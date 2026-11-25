@@ -56,6 +56,9 @@ public:
 
     void open_file_dialog(const std::string& filter, const std::string& tag, bool allow_multiple = false);
 
+    // Copies a picked local folder into MEMFS, then emits file_uploaded once with the folder root.
+    void open_folder_dialog(const std::string& tag);
+
     // Reads the file at the given MEMFS path and triggers a browser download.
     static void download_file(const std::string& path, const std::string& mime = "application/octet-stream");
 

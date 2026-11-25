@@ -71,10 +71,12 @@ public:
 signals:
     void update_camera_requested();
 
+public slots:
+    void schedule_update();
+
 private slots:
     void set_window_size(glm::uvec2 size);
     void handle_shortcuts(QKeyCombination key);
-    void schedule_update();
 
 private:
     SDL_Window* m_sdl_window;

@@ -9,6 +9,7 @@ class WeBIGeoHacks {
     this.spinnerElement = spinnerElement;
     this.loadingStatusElement = loadingStatusElement;
     this._readyCallback = null;
+    this.busyFolderTags = new Set();
 
     logWrapper.querySelector('#butclearlog').onclick = () => this.clearLog();
     logWrapper.querySelector('#buthidelog').onclick = () => this.hideLog();
@@ -82,30 +83,77 @@ class WeBIGeoHacks {
     this.webgpuTimingsAvailable = true;
   }
 
-  uploadFilesWithDialog(filter, tag, multiple) {
-    const fileInput = document.createElement('input');
-    fileInput.type = 'file';
-    fileInput.multiple = !!multiple;
-    if (typeof filter === 'string') fileInput.accept = filter;
-
-    fileInput.addEventListener('change', async function (event) {
-      try { eminstance.FS.mkdir('/upload'); } catch (e) {}
-      for (const file of Array.from(event.target.files)) {
-        const data = await new Promise(resolve => {
-          const reader = new FileReader();
-          reader.onload = e => resolve(new Uint8Array(e.target.result));
-          reader.readAsArrayBuffer(file);
-        });
-        const dstFileName = '/upload/' + file.name;
-        eminstance.FS.writeFile(dstFileName, data);
-        await eminstance.ccall('global_file_uploaded', null,
-          ['string', 'string'], [dstFileName, tag], { async: true });
-      }
-      fileInput.remove();
+  // Opens the browser picker and resolves with the chosen files, empty if cancelled.
+  pickFiles({ accept = '', multiple = false, directory = false } = {}) {
+    return new Promise(resolve => {
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.accept = accept;
+      input.multiple = multiple;
+      input.webkitdirectory = directory;
+      input.style.display = 'none';
+      const finish = () => { input.remove(); resolve(Array.from(input.files)); };
+      input.addEventListener('change', finish);
+      input.addEventListener('cancel', finish);
+      document.body.appendChild(input);
+      input.click();
     });
+  }
 
-    document.body.appendChild(fileInput);
-    fileInput.click();
+  // Copies a picked file into MEMFS below dir, keeps subfolders, returns the new path.
+  async copyToMemfs(file, dir) {
+    const dst = dir + '/' + (file.webkitRelativePath || file.name);
+    const data = new Uint8Array(await file.arrayBuffer());
+    eminstance.FS.mkdirTree(dst.substring(0, dst.lastIndexOf('/')));
+    eminstance.FS.writeFile(dst, data);
+    return dst;
+  }
+
+  notifyUploaded(path, tag) {
+    return eminstance.ccall('global_file_uploaded', null,
+      ['string', 'string'], [path, tag], { async: true });
+  }
+
+  async uploadFilesWithDialog(filter, tag, multiple) {
+    try {
+      for (const file of await this.pickFiles({ accept: filter, multiple }))
+        await this.notifyUploaded(await this.copyToMemfs(file, '/upload'), tag);
+    } catch (e) {
+      console.error('file upload failed:', e);
+    }
+  }
+
+  // Copies a whole local folder with subfolders into MEMFS, then reports the
+  // folder root once. Each tag holds one folder, a new pick replaces the old one.
+  async uploadFolderWithDialog(tag) {
+    const files = await this.pickFiles({ directory: true });
+    if (files.length === 0) return;
+
+    if (this.busyFolderTags.has(tag)) {
+      console.warn('folder upload still copying, ignored:', tag);
+      return;
+    }
+    this.busyFolderTags.add(tag);
+    const dir = '/upload_folders/' + tag;
+    try {
+      this.removeTree(dir);
+      for (const file of files) await this.copyToMemfs(file, dir);
+      await this.notifyUploaded(dir + '/' + files[0].webkitRelativePath.split('/')[0], tag);
+    } catch (e) {
+      console.error('folder upload failed:', e);
+      this.removeTree(dir);
+    } finally {
+      this.busyFolderTags.delete(tag);
+    }
+  }
+
+  removeTree(path) {
+    const FS = eminstance.FS;
+    if (!FS.analyzePath(path).exists) return;
+    if (!FS.isDir(FS.stat(path).mode)) { FS.unlink(path); return; }
+    for (const name of FS.readdir(path))
+      if (name !== '.' && name !== '..') this.removeTree(path + '/' + name);
+    FS.rmdir(path);
   }
 
   downloadFile(path, mime) {

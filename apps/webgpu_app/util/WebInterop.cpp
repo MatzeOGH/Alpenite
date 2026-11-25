@@ -37,6 +37,11 @@ void WebInterop::open_file_dialog(const std::string& filter, const std::string& 
     EM_ASM_({ eminstance.hacks.uploadFilesWithDialog(UTF8ToString($0), UTF8ToString($1), !!$2); }, filter.c_str(), tag.c_str(), (int)allow_multiple);
 }
 
+void WebInterop::open_folder_dialog(const std::string& tag)
+{
+    EM_ASM_({ eminstance.hacks.uploadFolderWithDialog(UTF8ToString($0)); }, tag.c_str());
+}
+
 void WebInterop::download_file(const std::string& path, const std::string& mime)
 {
     EM_ASM_({ eminstance.hacks.downloadFile(UTF8ToString($0), UTF8ToString($1)); }, path.c_str(), mime.c_str());

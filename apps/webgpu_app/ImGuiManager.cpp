@@ -372,7 +372,10 @@ bool ImGuiManager::FilePicker(const char* dialog_id,
     if (wants_open) {
         state.is_open = true;
         state.pending.clear();
-        WebInterop::instance().open_file_dialog(filters, dialog_id, allow_multiple);
+        if (mode == FilePickerMode::Folder)
+            WebInterop::instance().open_folder_dialog(dialog_id);
+        else
+            WebInterop::instance().open_file_dialog(filters, dialog_id, allow_multiple);
     }
     if (state.is_open && !state.pending.empty()) {
         out_paths = std::move(state.pending);
@@ -391,8 +394,10 @@ bool ImGuiManager::FilePicker(const char* dialog_id,
             config.flags |= ImGuiFileDialogFlags_ConfirmOverwrite;
             config.fileName = default_filename;
         } else {
-            config.countSelectionMax = allow_multiple ? 0 : 1;
+            config.countSelectionMax = (allow_multiple && mode == FilePickerMode::Open) ? 0 : 1;
         }
+        if (mode == FilePickerMode::Folder)
+            filters = nullptr; // ImGuiFileDialog picks folders when there is no filter
         ImGuiFileDialog::Instance()->OpenDialog(dialog_id, title, filters, config);
     }
     const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
@@ -403,6 +408,8 @@ bool ImGuiManager::FilePicker(const char* dialog_id,
         if (ImGuiFileDialog::Instance()->IsOk()) {
             if (mode == FilePickerMode::Save) {
                 out_paths.push_back(ImGuiFileDialog::Instance()->GetFilePathName());
+            } else if (mode == FilePickerMode::Folder) {
+                out_paths.push_back(ImGuiFileDialog::Instance()->GetCurrentPath());
             } else {
                 for (auto& [name, path] : ImGuiFileDialog::Instance()->GetSelection())
                     out_paths.push_back(path);

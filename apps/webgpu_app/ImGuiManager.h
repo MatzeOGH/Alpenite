@@ -68,11 +68,12 @@ public:
     // Draws a floating 48x48 icon tool button at the next bottom-left stack slot (claims s_tool_button_y).
     static bool FloatingToggleButton(const char* id, const char* icon, const char* tooltip, uint32_t* enabled);
 
-    enum class FilePickerMode { Open, Save };
+    enum class FilePickerMode { Open, Save, Folder };
 
     // ImGui-style file picker. Call every frame inside an ImGui frame. wants_open=true triggers the dialog to open.
     // Returns true (once) when the user has confirmed a selection; out_paths is filled with selected paths.
     // In Save mode on web, returns true immediately with a synthetic /download/<default_filename> path.
+    // In Folder mode filters are ignored and out_paths holds the one picked folder, on web its MEMFS copy.
     // NOTE: Uses WebInterop to be platform independent
     static bool FilePicker(const char* dialog_id,
         const char* title,
