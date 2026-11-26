@@ -95,7 +95,9 @@ qt_add_resources(webgpu_engine "shaders"
         "${SHADER_BASE_DIR}/util/shared_config.wgsl"
     )
 
-target_link_libraries(webgpu_engine PUBLIC nucleus Qt::Core webgpu)
+add_subdirectory(${CMAKE_SOURCE_DIR}/webgpu/alp_reader ${CMAKE_BINARY_DIR}/webgpu/alp_reader)
+
+target_link_libraries(webgpu_engine PUBLIC nucleus Qt::Core webgpu alp_reader)
 target_include_directories(webgpu_engine PRIVATE .)
 
 target_compile_definitions(webgpu_engine PUBLIC ALP_SHADER_DIR_WEBGPU_ENGINE="${CMAKE_CURRENT_SOURCE_DIR}/shaders/")
