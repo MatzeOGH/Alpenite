@@ -133,11 +133,9 @@ struct Cam {
 }
 @group(0) @binding(0) var<uniform> u : Cam;
 
-struct Vtx {
-    pos_cm     : vec3<i32>,
-    cluster_id : u32,
-}
-@group(1) @binding(0) var<storage, read> verts : array<Vtx>;
+@group(1) @binding(0) var<storage, read> positions_cm : array<i32>; // flat xyz
+@group(1) @binding(1) var<storage, read> indices      : array<u32>; // 3 per triangle
+@group(1) @binding(2) var<storage, read> cluster_ids  : array<u32>; // 1 per triangle
 
 fn to_rel(pos_cm : vec3<i32>) -> vec3<f32> {
     return vec3<f32>(pos_cm - u.cam_cm.xyz) * 0.01 - u.cam_frac.xyz;
@@ -169,12 +167,12 @@ struct FillOut {
 
 @vertex
 fn vs_fill(@builtin(vertex_index) vi : u32) -> FillOut {
-    let v = verts[vi];
-    let rel = to_rel(v.pos_cm);
+    let p = indices[vi] * 3u;
+    let rel = to_rel(vec3<i32>(positions_cm[p], positions_cm[p + 1u], positions_cm[p + 2u]));
     var out : FillOut;
     out.clip = to_clip(rel);
     out.rel  = rel;
-    out.cid  = v.cluster_id;
+    out.cid  = cluster_ids[vi / 3u];
     let k = vi % 3u;
     out.bary = vec3<f32>(f32(k == 0u), f32(k == 1u), f32(k == 2u));
     return out;
@@ -461,12 +459,15 @@ void AlpeniteRenderer::initialise_gpu()
 
     m_mesh_shader_module = m_context->webgpu_ctx().resource_registry().compile_shader_from_code(device, kClusterShader, "AlpeniteRenderer::cluster");
 
-    WGPUBindGroupLayoutEntry vertex_storage_entry {};
-    vertex_storage_entry.binding = 0;
-    vertex_storage_entry.visibility = WGPUShaderStage_Vertex;
-    vertex_storage_entry.buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+    // positions, indices, cluster ids
+    std::vector<WGPUBindGroupLayoutEntry> vertex_storage_entries(3);
+    for (uint32_t i = 0; i < 3; ++i) {
+        vertex_storage_entries[i].binding = i;
+        vertex_storage_entries[i].visibility = WGPUShaderStage_Vertex;
+        vertex_storage_entries[i].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+    }
     m_mesh_vertex_bind_group_layout = std::make_unique<webgpu::raii::BindGroupLayout>(
-        device, std::vector<WGPUBindGroupLayoutEntry> { vertex_storage_entry }, "alpenite mesh vertex storage layout");
+        device, vertex_storage_entries, "alpenite mesh vertex storage layout");
 
     m_mesh_pipeline_layout = std::make_unique<webgpu::raii::PipelineLayout>(
         device, std::vector<WGPUBindGroupLayout> { m_camera_bind_group_layout->handle(), m_mesh_vertex_bind_group_layout->handle() },
@@ -497,23 +498,22 @@ void AlpeniteRenderer::initialise_gpu()
     mesh_desc.fragment = &mesh_fragment;
 
     m_mesh_pipeline = std::make_unique<webgpu::raii::RenderPipeline>(device, mesh_desc);
-    
-    m_dag_dir = R"(C:\Users\matth\Downloads\stephansdom-2026-11-10\dag)";
-    try {
-        load_cluster_level(m_dag_dir, m_level);
-    } catch (const std::exception& e) {
-        qWarning() << "alpenite: failed to load clusters:" << e.what();
-    }
 }
 
 void AlpeniteRenderer::load_cluster_level(const std::filesystem::path& dag_dir, uint8_t level)
 {
+    if (!std::filesystem::is_directory(dag_dir)) {
+        qWarning() << "alpenite: no dag folder at" << dag_dir.string() << ", open one first";
+        return;
+    }
     const alp_load::Mesh mesh = alp_load::load_level(dag_dir, level);
 
-    m_mesh_vbo.reset();
+    m_mesh_positions.reset();
+    m_mesh_indices.reset();
+    m_mesh_cluster_ids.reset();
     m_mesh_vertex_bind_group.reset();
     m_mesh_vertex_count = 0;
-    if (mesh.vertices.empty()) {
+    if (mesh.indices.empty()) {
         qWarning() << "alpenite: dag level" << level << "produced no geometry";
         return;
     }
@@ -521,15 +521,27 @@ void AlpeniteRenderer::load_cluster_level(const std::filesystem::path& dag_dir, 
     WGPUDevice device = m_context->webgpu_ctx().device();
     WGPUQueue  queue  = m_context->webgpu_ctx().queue();
 
-    m_mesh_vbo = std::make_unique<webgpu::raii::RawBuffer<alp_load::Vertex>>(
-        device, WGPUBufferUsage(WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst), mesh.vertices.size(), "alpenite cluster vbo");
-    m_mesh_vbo->write(queue, mesh.vertices.data(), mesh.vertices.size());
-    m_mesh_vertex_count = uint32_t(mesh.vertices.size());
+    const auto upload = [&](const auto& data, const char* label) {
+        using T = typename std::decay_t<decltype(data)>::value_type;
+        auto buffer = std::make_unique<webgpu::raii::RawBuffer<T>>(
+            device, WGPUBufferUsage(WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst), data.size(), label);
+        buffer->write(queue, data.data(), data.size());
+        return buffer;
+    };
+    m_mesh_positions = upload(mesh.positions_cm, "alpenite cluster positions");
+    m_mesh_indices = upload(mesh.indices, "alpenite cluster indices");
+    m_mesh_cluster_ids = upload(mesh.cluster_ids, "alpenite cluster ids");
+    m_mesh_vertex_count = uint32_t(mesh.indices.size());
 
     m_mesh_vertex_bind_group = std::make_unique<webgpu::raii::BindGroup>(device, *m_mesh_vertex_bind_group_layout,
-        std::initializer_list<WGPUBindGroupEntry> { m_mesh_vbo->create_bind_group_entry(0) }, "alpenite mesh vertex bind group");
+        std::initializer_list<WGPUBindGroupEntry> {
+            m_mesh_positions->create_bind_group_entry(0),
+            m_mesh_indices->create_bind_group_entry(1),
+            m_mesh_cluster_ids->create_bind_group_entry(2),
+        },
+        "alpenite mesh vertex bind group");
 
-    qInfo() << "alpenite: loaded dag level" << level << "-" << m_mesh_vertex_count << "verts," << (m_mesh_vertex_count / 3) << "tris";
+    qInfo() << "alpenite: loaded dag level" << level << "-" << (mesh.positions_cm.size() / 3) << "verts," << (m_mesh_vertex_count / 3) << "tris";
 }
 
 void AlpeniteRenderer::paint(webgpu::rg::RenderGraph* rg, webgpu::rg::TextureHandle target, [[maybe_unused]] glm::uvec2 size)

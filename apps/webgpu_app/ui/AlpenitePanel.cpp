@@ -19,10 +19,13 @@
 #include "AlpenitePanel.h"
 
 #include <IconsFontAwesome5.h>
+#include <filesystem>
 #include <imgui.h>
 #include <string>
+#include <vector>
 
 #include "App.h"
+#include "ImGuiManager.h"
 #include "webgpu/engine/AlpeniteRenderer.h"
 
 namespace webgpu_app {
@@ -43,7 +46,9 @@ void AlpenitePanel::draw_panel()
         return;
     }
 
+    bool open_folder = false;
     if (ImGui::CollapsingHeader(ICON_FA_CUBES " Clusters", ImGuiTreeNodeFlags_DefaultOpen)) {
+        open_folder = ImGui::Button(ICON_FA_FOLDER_OPEN " Open dataset folder");
         const int level = renderer->cluster_level();
         const std::string label = "Level " + std::to_string(level);
         if (ImGui::BeginCombo("DAG level", label.c_str())) {
@@ -66,6 +71,17 @@ void AlpenitePanel::draw_panel()
         }
 
         ImGui::TextDisabled("%u triangles", renderer->cluster_triangle_count());
+    }
+
+    std::vector<std::string> paths;
+    if (ImGuiManager::FilePicker("alpenite_dag", "Open dataset folder", nullptr, open_folder, paths, false, ".", ImGuiManager::FilePickerMode::Folder)) {
+        std::filesystem::path dir(std::u8string(paths.front().begin(), paths.front().end()));
+        std::error_code ec;
+        if (std::filesystem::is_directory(dir / "dag", ec)) {
+            dir /= "dag";
+        }
+        renderer->set_dag_dir(dir);
+        m_app->schedule_update();
     }
 }
 

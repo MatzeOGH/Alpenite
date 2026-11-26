@@ -88,6 +88,7 @@ public:
 
     void load_cluster_level(const std::filesystem::path& dag_dir, uint8_t level);
 
+    void set_dag_dir(const std::filesystem::path& dir) { m_dag_dir = dir; m_reload_pending = true; }
     uint8_t cluster_level() const { return m_level; }
     void set_cluster_level(uint8_t level) { if (level != m_level) { m_level = level; m_reload_pending = true; } }
     bool wireframe_enabled() const { return m_wireframe_enabled; }
@@ -123,7 +124,9 @@ public:
     std::unique_ptr<webgpu::raii::ShaderModule> m_mesh_shader_module;
     std::unique_ptr<webgpu::raii::PipelineLayout> m_mesh_pipeline_layout;
     std::unique_ptr<webgpu::raii::RenderPipeline> m_mesh_pipeline;
-    std::unique_ptr<webgpu::raii::RawBuffer<alp_load::Vertex>> m_mesh_vbo; // storage buffer, pulled by vertex_index
+    std::unique_ptr<webgpu::raii::RawBuffer<int32_t>> m_mesh_positions;
+    std::unique_ptr<webgpu::raii::RawBuffer<uint32_t>> m_mesh_indices;
+    std::unique_ptr<webgpu::raii::RawBuffer<uint32_t>> m_mesh_cluster_ids;
     std::unique_ptr<webgpu::raii::BindGroupLayout> m_mesh_vertex_bind_group_layout;
     std::unique_ptr<webgpu::raii::BindGroup> m_mesh_vertex_bind_group;
     uint32_t m_mesh_vertex_count = 0;
