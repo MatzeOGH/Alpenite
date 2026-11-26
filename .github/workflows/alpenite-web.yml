@@ -1,0 +1,154 @@
+# Fork-only: builds the multithreaded webgpu_app and deploys it to this fork's GitHub Pages.
+# Runs on "Run workflow" in the Actions tab (pick any branch), or on a push whose
+# commit message contains [deploy]. The repository check keeps it inert upstream.
+name: "Alpenite Web"
+
+on:
+  workflow_dispatch:
+  push:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: alpenite-web
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: >
+      github.repository == 'MatzeOGH/Alpenite' &&
+      (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[deploy]'))
+    runs-on: ubuntu-24.04
+
+    steps:
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y build-essential ccache ninja-build
+
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+        fetch-tags: true
+
+    - name: Load CI versions
+      run: cat .github/ci-versions.env >> "$GITHUB_ENV"
+
+    - uses: mymindstorm/setup-emsdk@v15
+      with:
+        version: ${{ env.WEBASSEMBLY_VERSION }}
+        actions-cache-folder: emsdk-cache
+        cache-key: emsdk-${{ runner.os }}-${{ env.WEBASSEMBLY_VERSION }}
+
+    - name: Use stable Emscripten path
+      shell: bash
+      run: |
+        STABLE_EMSDK_ROOT="${{ github.workspace }}/emsdk-cache/emsdk-main"
+        "$STABLE_EMSDK_ROOT/emsdk" activate "$WEBASSEMBLY_VERSION"
+        "$STABLE_EMSDK_ROOT/emsdk" construct_env | while IFS= read -r line; do
+          case "$line" in
+            "PATH += "*) echo "${line#PATH += }" >> "$GITHUB_PATH" ;;
+            *" = "*) echo "${line%% = *}=${line#* = }" >> "$GITHUB_ENV" ;;
+          esac
+        done
+
+    - name: Install Qt native version (required for cross building)
+      uses: jurplel/install-qt-action@v4
+      with:
+        version: ${{ env.QT_VERSION }}
+        host: linux
+        target: 'desktop'
+        arch: linux_gcc_64
+        dir: '${{github.workspace}}/qt_host'
+        install-deps: 'true'
+        modules: 'qtshadertools'
+        cache: true
+        tools: 'tools_cmake'
+
+    - name: Set reusable strings
+      run: |
+        echo "BUILD_DIR=$(pwd)/build" >> $GITHUB_ENV
+        echo "QT_WASM_ROOT_DIR=$(pwd)/qt_wasm_lite" >> $GITHUB_ENV
+        echo "QT_SRC_CONFIGURE=$(pwd)/qt_src/configure" >> $GITHUB_ENV
+
+    # same flags and key as deploy.yml's wasm_mt job, so the Qt build cache is shared
+    - name: Cache Qt WebAssembly build
+      id: qt-cache
+      uses: actions/cache@v6
+      with:
+        path: qt_wasm_lite
+        key: wasm_mt_qt-${{ env.QT_VERSION }}_emcc-${{ env.WEBASSEMBLY_VERSION }}_qtpositioning_${{ hashFiles('misc/qt_lite.txt', 'misc/qt_68_qtbase_remove_dejavu_fonts.patch') }}
+
+    - name: Download, patch and build Qt for WebAssembly
+      if: steps.qt-cache.outputs.cache-hit != 'true'
+      run: |
+        git clone --branch $QT_VERSION git://code.qt.io/qt/qt5.git qt_src
+        mkdir qt_wasm_build && cd qt_wasm_build
+        $QT_SRC_CONFIGURE -qt-host-path $QT_ROOT_DIR -platform wasm-emscripten -init-submodules -submodules qtdeclarative,qtbase,qtpositioning -skip qtlanguageserver,qtquicktimeline,qtimageformats
+        (cd ../qt_src/qtbase && git apply ${{github.workspace}}/misc/qt_68_qtbase_remove_dejavu_fonts.patch)
+        cd .. && rm -rf qt_wasm_build && mkdir qt_wasm_build && cd qt_wasm_build
+        $QT_SRC_CONFIGURE -qt-host-path $QT_ROOT_DIR -platform wasm-emscripten -release -optimize-size -submodules qtdeclarative,qtbase,qtpositioning -skip qtlanguageserver,qtquicktimeline,qtimageformats -gui $(cat ${{github.workspace}}/misc/qt_lite.txt) -feature-thread -prefix "$QT_WASM_ROOT_DIR/"
+        cmake --build . --parallel && cmake --install .
+        [ -n "$(ls -A $QT_WASM_ROOT_DIR)" ]
+
+    - name: Set ccache config
+      run: |
+        echo "CCACHE_DIR=${{ github.workspace }}/.ccache" >> "$GITHUB_ENV"
+        echo "CCACHE_BASEDIR=${{ github.workspace }}" >> "$GITHUB_ENV"
+        echo "CCACHE_COMPRESS=true" >> "$GITHUB_ENV"
+        echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
+        echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
+
+    - name: Cache ccache
+      uses: actions/cache@v6
+      with:
+        path: ${{ github.workspace }}/.ccache
+        key: ccache-alpenite-wasm_mt-${{ env.WEBASSEMBLY_VERSION }}-${{ env.QT_VERSION }}-${{ github.run_id }}
+        restore-keys: ccache-alpenite-wasm_mt-${{ env.WEBASSEMBLY_VERSION }}-${{ env.QT_VERSION }}-
+
+    - name: Configure
+      run: >
+        $QT_WASM_ROOT_DIR/bin/qt-cmake
+        -G Ninja
+        -B $BUILD_DIR
+        -DCMAKE_BUILD_TYPE=Release
+        -DFMT_INSTALL=OFF
+        -DALP_ENABLE_THREADING=ON
+        -DALP_ENABLE_ASSERTS=OFF
+        -DCMAKE_C_COMPILER_LAUNCHER=ccache
+        -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+        -S ${{ github.workspace }}
+
+    - name: Build webgpu_app
+      run: cmake --build $BUILD_DIR --target webgpu_app
+
+    - name: Collect site
+      run: |
+        mkdir site
+        cd $BUILD_DIR/apps/webgpu_app
+        cp *.html *.js *.wasm *.css *.svg *.ico ${{ github.workspace }}/site/
+        cd ${{ github.workspace }}/site
+        test -f webgpu_app.html && test -f webgpu_app.wasm
+        # GitHub Pages cannot send COOP/COEP headers, the service worker adds them for SharedArrayBuffer
+        wget -q -O coi-serviceworker.min.js https://raw.githubusercontent.com/gzuidhof/coi-serviceworker/master/coi-serviceworker.min.js
+        sed -i -e 's#<body onload="init()">#<body onload="init()"><script src="coi-serviceworker\.min\.js"></script>#g' webgpu_app.html
+        echo '<meta http-equiv="refresh" content="0; url=webgpu_app.html?alpenite">' > index.html
+
+    - uses: actions/upload-pages-artifact@v5
+      with:
+        path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+    - uses: actions/configure-pages@v6
+    - id: deployment
+      uses: actions/deploy-pages@v5
