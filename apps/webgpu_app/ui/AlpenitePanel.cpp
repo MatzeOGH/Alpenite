@@ -49,20 +49,14 @@ void AlpenitePanel::draw_panel()
     bool open_folder = false;
     if (ImGui::CollapsingHeader(ICON_FA_CUBES " Clusters", ImGuiTreeNodeFlags_DefaultOpen)) {
         open_folder = ImGui::Button(ICON_FA_FOLDER_OPEN " Open dataset folder");
-        const int level = renderer->cluster_level();
-        const std::string label = "Level " + std::to_string(level);
-        if (ImGui::BeginCombo("DAG level", label.c_str())) {
-            for (int l = 0; l <= int(webgpu_engine::AlpeniteRenderer::max_cluster_level()); ++l) {
-                const bool selected = (l == level);
-                const std::string item = "Level " + std::to_string(l) + (l == 0 ? "  (coarsest)" : l == int(webgpu_engine::AlpeniteRenderer::max_cluster_level()) ? "  (finest)" : "");
-                if (ImGui::Selectable(item.c_str(), selected)) {
-                    renderer->set_cluster_level(uint8_t(l));
-                }
-                if (selected) {
-                    ImGui::SetItemDefaultFocus();
-                }
-            }
-            ImGui::EndCombo();
+
+        float px = renderer->pixel_error();
+        if (ImGui::SliderFloat("Pixel error", &px, 0.25f, 32.0f, "%.2f px", ImGuiSliderFlags_Logarithmic)) {
+            renderer->set_pixel_error(px);
+        }
+        bool frozen = renderer->cut_frozen();
+        if (ImGui::Checkbox("Freeze cut", &frozen)) {
+            renderer->set_cut_frozen(frozen);
         }
 
         bool wireframe = renderer->wireframe_enabled();
@@ -70,7 +64,11 @@ void AlpenitePanel::draw_panel()
             renderer->set_wireframe_enabled(wireframe);
         }
 
-        ImGui::TextDisabled("%u triangles", renderer->cluster_triangle_count());
+        if (renderer->dataset_loaded()) {
+            ImGui::TextDisabled("%llu triangles", (unsigned long long)renderer->cluster_triangle_count());
+        } else {
+            ImGui::TextDisabled("pick the dataset folder (with dag and bvh)");
+        }
     }
 
     std::vector<std::string> paths;

@@ -205,7 +205,7 @@ constexpr double WGS84_B = 6356752.314245;
 constexpr double WGS84_A_SQ = WGS84_A * WGS84_A;
 constexpr double WGS84_B_SQ = WGS84_B * WGS84_B;
 
-constexpr double FOV      = 75.0 * 3.14159265358979323846 / 180.0; 
+constexpr double FOV      = 75.0 * 3.14159265358979323846 / 180.0;
 constexpr double MAX_DIST = 8e6;  // max camera distance in meters
 
 
@@ -234,7 +234,7 @@ void ecef_to_geodetic(glm::dvec3 point, double& lat, double& lon, double& height
 
     double lat_sin = glm::sin(lat);
     double n = WGS84_A / glm::sqrt(1.0 - e2 * lat_sin * lat_sin);
-    height = glm::abs(lat) < 1.5 ? r / glm::cos(lat) - n 
+    height = glm::abs(lat) < 1.5 ? r / glm::cos(lat) - n
                                  : point.z / glm::sin(lat) - n * ( 1 - e2);
 }
 
@@ -252,7 +252,7 @@ static glm::dvec3 geodetic_to_ecef(double lat, double lon, double height)
 
 
 // geodetic normal of an ECEF point
-static glm::dvec3 ecef_up(glm::dvec3 point) 
+static glm::dvec3 ecef_up(glm::dvec3 point)
 {
     glm::dvec3 n {
         point.x / (WGS84_A_SQ),
@@ -265,7 +265,7 @@ static glm::dvec3 ecef_up(glm::dvec3 point)
 
 // local east north up at an ECEF point
 // input: ecef point
-// output: east, north & up 
+// output: east, north & up
 static void local_enu( glm::dvec3 point, glm::dvec3& east, glm::dvec3& north, glm::dvec3& up)
 {
     up = ecef_up(point);
@@ -282,8 +282,8 @@ static void local_enu( glm::dvec3 point, glm::dvec3& east, glm::dvec3& north, gl
 // input: `AlpeniteCamera`
 // output: `out_eye`   vector from the camera to the pivot time `distance`
 //         `out_fwd`   points from the camera to the pivot
-//         `out_right` points along the horizon 
-//         `out_up`    camera's screen up vector 
+//         `out_right` points along the horizon
+//         `out_up`    camera's screen up vector
 void camera_eye(AlpeniteCamera camera, glm::dvec3& out_eye, glm::dvec3& out_fwd, glm::dvec3& out_right, glm::dvec3& out_up) {
     glm::dvec3 east, north, up;
     local_enu(camera.centre, east, north, up);
@@ -303,7 +303,7 @@ void camera_eye(AlpeniteCamera camera, glm::dvec3& out_eye, glm::dvec3& out_fwd,
 // orbit camera
 // input: `dx`
 //        `dy`
-static void camera_orbit(AlpeniteCamera& camera, double dx, double dy) 
+static void camera_orbit(AlpeniteCamera& camera, double dx, double dy)
 {
     constexpr double scale = 0.004;
     camera.yaw -= dx * scale;
@@ -344,7 +344,7 @@ static void camera_look(AlpeniteCamera& camera, double dx, double dy)
 
     double heading = glm::atan(glm::dot(fwd, e), glm::dot(fwd, n)) + dx * 0.003;   // from north
     double elevation = glm::clamp(glm::asin(glm::clamp(glm::dot(fwd, u), -1.0, 1.0)) - dy * 0.003, -1.55, 1.55);
-    
+
     camera_aim(camera, eye, glm::cos(elevation) * (glm::sin(heading) * e + glm::cos(heading) * n) + glm::sin(elevation) * u);
 }
 
@@ -500,27 +500,20 @@ void AlpeniteRenderer::initialise_gpu()
     m_mesh_pipeline = std::make_unique<webgpu::raii::RenderPipeline>(device, mesh_desc);
 }
 
-void AlpeniteRenderer::load_cluster_level(const std::filesystem::path& dag_dir, uint8_t level)
+void AlpeniteRenderer::reload()
 {
-    if (!std::filesystem::is_directory(dag_dir)) {
-        qWarning() << "alpenite: no dag folder at" << dag_dir.string() << ", open one first";
-        return;
-    }
-    const alp_load::Mesh mesh = alp_load::load_level(dag_dir, level);
-
+    m_mesh_vertex_bind_group.reset();
     m_mesh_positions.reset();
     m_mesh_indices.reset();
     m_mesh_cluster_ids.reset();
-    m_mesh_vertex_bind_group.reset();
-    m_mesh_vertex_count = 0;
-    if (mesh.indices.empty()) {
-        qWarning() << "alpenite: dag level" << level << "produced no geometry";
+    m_dataset.reset();
+    m_draws.clear();
+    if (!std::filesystem::is_directory(m_dag_dir) || !std::filesystem::exists(m_dag_dir.parent_path() / "bvh" / "index.bin")) {
+        qWarning() << "alpenite: need a dag folder with a bvh folder next to it, got" << m_dag_dir.string();
         return;
     }
-
     WGPUDevice device = m_context->webgpu_ctx().device();
     WGPUQueue  queue  = m_context->webgpu_ctx().queue();
-
     const auto upload = [&](const auto& data, const char* label) {
         using T = typename std::decay_t<decltype(data)>::value_type;
         auto buffer = std::make_unique<webgpu::raii::RawBuffer<T>>(
@@ -528,10 +521,15 @@ void AlpeniteRenderer::load_cluster_level(const std::filesystem::path& dag_dir, 
         buffer->write(queue, data.data(), data.size());
         return buffer;
     };
-    m_mesh_positions = upload(mesh.positions_cm, "alpenite cluster positions");
-    m_mesh_indices = upload(mesh.indices, "alpenite cluster indices");
-    m_mesh_cluster_ids = upload(mesh.cluster_ids, "alpenite cluster ids");
-    m_mesh_vertex_count = uint32_t(mesh.indices.size());
+
+    // upload alenite meshes to the GPU
+    {
+        alp_load::AlpeniteMesh mesh;
+        m_dataset = alp_load::load(m_dag_dir, mesh);
+        m_mesh_positions = upload(mesh.positions_cm, "alpenite cluster positions");
+        m_mesh_indices = upload(mesh.indices, "alpenite cluster indices");
+        m_mesh_cluster_ids = upload(mesh.cluster_ids, "alpenite cluster ids");
+    }
 
     m_mesh_vertex_bind_group = std::make_unique<webgpu::raii::BindGroup>(device, *m_mesh_vertex_bind_group_layout,
         std::initializer_list<WGPUBindGroupEntry> {
@@ -540,18 +538,17 @@ void AlpeniteRenderer::load_cluster_level(const std::filesystem::path& dag_dir, 
             m_mesh_cluster_ids->create_bind_group_entry(2),
         },
         "alpenite mesh vertex bind group");
-
-    qInfo() << "alpenite: loaded dag level" << level << "-" << (mesh.positions_cm.size() / 3) << "verts," << (m_mesh_vertex_count / 3) << "tris";
 }
 
 void AlpeniteRenderer::paint(webgpu::rg::RenderGraph* rg, webgpu::rg::TextureHandle target, [[maybe_unused]] glm::uvec2 size)
 {
     m_viewport = size;
 
+    // reload mesh data
     if (m_reload_pending) {
         m_reload_pending = false;
         try {
-            load_cluster_level(m_dag_dir, m_level);
+            reload();
         } catch (const std::exception& e) {
             qWarning() << "alpenite: reload failed:" << e.what();
         }
@@ -563,9 +560,26 @@ void AlpeniteRenderer::paint(webgpu::rg::RenderGraph* rg, webgpu::rg::TextureHan
     camera_eye(m_camera, eye, fwd, right, up);
 
     double near = glm::max(m_camera.distance * 0.002, 0.05);
-    double f = 1.0 / glm::tan(glm::radians(75.0) * 0.5); // field of view
+    double field_of_view = 1.0 / glm::tan(glm::radians(75.0) * 0.5);
 
-    for ( int i = 0; i < 3; ++i) 
+    if (m_dataset && !m_cut_frozen) {
+
+        const double sx = double(size.x) / (field_of_view * double(size.y));
+        const double sy = 1.0 / field_of_view;
+        const alp_load::Frustum frustum {
+            eye,
+            {
+                fwd * sx + right,
+                fwd * sx - right,
+                fwd * sy + up,
+                fwd * sy - up, fwd
+            }
+        };
+
+        m_draws = alp_load::select_cut(*m_dataset, frustum, field_of_view * double(size.y) / 2.0, m_pixel_error);
+    }
+
+    for ( int i = 0; i < 3; ++i)
     {
         // split into cm and fract part
         double cm = glm::floor(eye[i] * 100.0);
@@ -577,7 +591,7 @@ void AlpeniteRenderer::paint(webgpu::rg::RenderGraph* rg, webgpu::rg::TextureHan
     uniform.right = glm::vec4(glm::vec3(right), 1.0);
     uniform.up = glm::vec4(glm::vec3(up), 1.0);
     uniform.fwd = glm::vec4(glm::vec3(fwd), 1.0);
-    uniform.proj = glm::vec4(float ( f * size.y / size.x), float(f), float(near), 0.0f);
+    uniform.proj = glm::vec4(float ( field_of_view * size.y / size.x), float(field_of_view), float(near), 0.0f);
 
     glm::dvec3 eye_unit = eye / glm::dvec3(WGS84_A, WGS84_A, WGS84_B);
     uniform.globe_eye = glm::vec4(glm::vec3(eye_unit), float(glm::dot(eye_unit, eye_unit) - 1.0));
@@ -586,7 +600,7 @@ void AlpeniteRenderer::paint(webgpu::rg::RenderGraph* rg, webgpu::rg::TextureHan
 
     m_camera_config_ubo->update_gpu_data(m_context->webgpu_ctx().queue());
 
-
+    // DRAWING
 
     auto depth = rg->create_transient_texture("alpenite.depth", webgpu::rg::texture_relative(m_depth_format, target, 1.0f));
 
@@ -600,17 +614,18 @@ void AlpeniteRenderer::paint(webgpu::rg::RenderGraph* rg, webgpu::rg::TextureHan
             wgpuRenderPassEncoderSetBindGroup(c.render_pass, 0, m_camera_bind_group->handle(), 0, nullptr);
             wgpuRenderPassEncoderDraw(c.render_pass, 3, 1, 0, 0);
 
-            // clusters: vertex pulling, so no vertex buffer, just the storage bind group
-            if (m_mesh_pipeline && m_mesh_vertex_bind_group && m_mesh_vertex_count > 0) {
+            if (m_mesh_pipeline && m_mesh_vertex_bind_group && !m_draws.empty()) {
                 wgpuRenderPassEncoderSetPipeline(c.render_pass, m_mesh_pipeline->handle());
                 wgpuRenderPassEncoderSetBindGroup(c.render_pass, 0, m_camera_bind_group->handle(), 0, nullptr);
                 wgpuRenderPassEncoderSetBindGroup(c.render_pass, 1, m_mesh_vertex_bind_group->handle(), 0, nullptr);
-                wgpuRenderPassEncoderDraw(c.render_pass, m_mesh_vertex_count, 1, 0, 0);
+                for (const alp_load::DrawRange& r : m_draws) {
+                    wgpuRenderPassEncoderDraw(c.render_pass, r.triangle_count * 3, 1, r.first_triangle * 3, 0);
+                }
             }
         });
 }
 
-void AlpeniteRenderer::advance(double dt) 
+void AlpeniteRenderer::advance(double dt)
 {
     double move_fwd   = (double(m_keys.forward) - double(m_keys.back));
     double move_right = (double(m_keys.right) - double(m_keys.left));
@@ -628,7 +643,7 @@ void AlpeniteRenderer::advance(double dt)
     double a = glm::max(glm::abs(alt), 20.0);
     if (a > 1000.0)
         a = 1000.0 * glm::pow(a / 1000.0, 0.75);
-    
+
     double step = a * 0.5 * m_camera.speed * ( m_keys.fast ? 10.0 : 1.0) * glm::min(dt, 0.1);
     glm::dvec3 new_eye = eye + (fwd * move_fwd + ecef_up(eye) * move_up) * step;
 
@@ -648,7 +663,7 @@ void AlpeniteRenderer::advance(double dt)
     {
         return;
     }
-    
+
     camera_aim(m_camera, new_eye, fwd);
 }
 
@@ -670,20 +685,20 @@ void AlpeniteRenderer::mouse_move(nucleus::event_parameter::Mouse m)
     }
 }
 
-void AlpeniteRenderer::mouse_press(nucleus::event_parameter::Mouse m) 
-{ 
+void AlpeniteRenderer::mouse_press(nucleus::event_parameter::Mouse m)
+{
     m_buttons = m.buttons;
 }
 
-void AlpeniteRenderer::wheel_turn(nucleus::event_parameter::Wheel w) 
-{ 
+void AlpeniteRenderer::wheel_turn(nucleus::event_parameter::Wheel w)
+{
     double notch = w.angle_delta.y() / 200.0;
 
     if(m_buttons & Qt::RightButton)
     {
         m_camera.speed = glm::clamp(m_camera.speed * glm::pow(1.25, notch), 1e-3, 1e3);
     }
-    else 
+    else
     {
         m_camera.distance = glm::clamp(m_camera.distance * glm::pow(0.85, notch), 1.0, 8e6);
     }
@@ -697,7 +712,7 @@ void AlpeniteRenderer::key_press(QKeyCombination key)
     }
 }
 
-void AlpeniteRenderer::key_release(QKeyCombination key) 
+void AlpeniteRenderer::key_release(QKeyCombination key)
 {
     if (bool* k = fly_key(m_keys, key.key()))
     {

@@ -67,7 +67,7 @@ struct AlpeniteUniform
     glm::vec4  fwd;
     glm::vec4  proj;     // f / aspect, f, near
     glm::ivec4 cam_cm;   // camera pos in cm
-    glm::vec4  cam_frac; // fraction in m from `cam_frac`
+    glm::vec4  cam_frac; // fraction in meters from `cam_frac`
 
     glm::vec4  globe_eye; // ray traced globe
     glm::vec4  misc; // x: wireframe on/off
@@ -86,15 +86,20 @@ public:
     void paint(webgpu::rg::RenderGraph* rg, webgpu::rg::TextureHandle target, glm::uvec2 size);
     void advance(double dt);
 
-    void load_cluster_level(const std::filesystem::path& dag_dir, uint8_t level);
-
     void set_dag_dir(const std::filesystem::path& dir) { m_dag_dir = dir; m_reload_pending = true; }
-    uint8_t cluster_level() const { return m_level; }
-    void set_cluster_level(uint8_t level) { if (level != m_level) { m_level = level; m_reload_pending = true; } }
+    bool dataset_loaded() const { return m_dataset != nullptr; }
+    float pixel_error() const { return m_pixel_error; }
+    void set_pixel_error(float px) { m_pixel_error = px; }
+    bool cut_frozen() const { return m_cut_frozen; }
+    void set_cut_frozen(bool on) { m_cut_frozen = on; }
     bool wireframe_enabled() const { return m_wireframe_enabled; }
     void set_wireframe_enabled(bool on) { m_wireframe_enabled = on; }
-    uint32_t cluster_triangle_count() const { return m_mesh_vertex_count / 3; }
-    static constexpr uint8_t max_cluster_level() { return 14; }
+    uint64_t cluster_triangle_count() const
+    {
+        uint64_t n = 0;
+        for (const alp_load::DrawRange& r : m_draws) n += r.triangle_count;
+        return n;
+    }
 
 public slots:
     void mouse_move(nucleus::event_parameter::Mouse m);
@@ -124,17 +129,23 @@ public:
     std::unique_ptr<webgpu::raii::ShaderModule> m_mesh_shader_module;
     std::unique_ptr<webgpu::raii::PipelineLayout> m_mesh_pipeline_layout;
     std::unique_ptr<webgpu::raii::RenderPipeline> m_mesh_pipeline;
+
     std::unique_ptr<webgpu::raii::RawBuffer<int32_t>> m_mesh_positions;
     std::unique_ptr<webgpu::raii::RawBuffer<uint32_t>> m_mesh_indices;
     std::unique_ptr<webgpu::raii::RawBuffer<uint32_t>> m_mesh_cluster_ids;
     std::unique_ptr<webgpu::raii::BindGroupLayout> m_mesh_vertex_bind_group_layout;
     std::unique_ptr<webgpu::raii::BindGroup> m_mesh_vertex_bind_group;
-    uint32_t m_mesh_vertex_count = 0;
+
+    std::shared_ptr<const alp_load::Dataset> m_dataset;
+    std::vector<alp_load::DrawRange> m_draws; // only here because of the debug UI panel...
 
     std::filesystem::path m_dag_dir;
-    uint8_t m_level = 14;
     bool m_wireframe_enabled = true;
     bool m_reload_pending = false;
+    bool m_cut_frozen = false;
+    float m_pixel_error = 2.0f;
+
+    void reload();
 
     static constexpr WGPUTextureFormat m_depth_format = WGPUTextureFormat_Depth32Float;
 };
