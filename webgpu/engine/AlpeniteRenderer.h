@@ -142,7 +142,7 @@ public:
     std::vector<alp_load::DrawRange> m_draws; // only here because of the debug UI panel...
 
     std::filesystem::path m_dag_dir;
-    bool m_wireframe_enabled = true;
+    bool m_wireframe_enabled = false;
     int m_color_mode = 0;
     bool m_reload_pending = false;
     bool m_cut_frozen = false;
