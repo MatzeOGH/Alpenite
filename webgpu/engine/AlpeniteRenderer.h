@@ -70,7 +70,7 @@ struct AlpeniteUniform
     glm::vec4  cam_frac; // fraction in meters from `cam_frac`
 
     glm::vec4  globe_eye; // ray traced globe
-    glm::vec4  misc; // x: wireframe on/off
+    glm::vec4  misc; // x: wireframe on/off, z: colour mode
 };
 
 
@@ -94,6 +94,8 @@ public:
     void set_cut_frozen(bool on) { m_cut_frozen = on; }
     bool wireframe_enabled() const { return m_wireframe_enabled; }
     void set_wireframe_enabled(bool on) { m_wireframe_enabled = on; }
+    int color_mode() const { return m_color_mode; }
+    void set_color_mode(int mode) { m_color_mode = mode; } // 0 cluster, 1 triangle
     uint64_t cluster_triangle_count() const
     {
         uint64_t n = 0;
@@ -141,6 +143,7 @@ public:
 
     std::filesystem::path m_dag_dir;
     bool m_wireframe_enabled = true;
+    int m_color_mode = 0;
     bool m_reload_pending = false;
     bool m_cut_frozen = false;
     float m_pixel_error = 2.0f;

@@ -59,6 +59,11 @@ void AlpenitePanel::draw_panel()
             renderer->set_cut_frozen(frozen);
         }
 
+        int color_mode = renderer->color_mode();
+        if (ImGui::Combo("Colour", &color_mode, "Cluster\0Triangle\0")) {
+            renderer->set_color_mode(color_mode);
+        }
+
         bool wireframe = renderer->wireframe_enabled();
         if (ImGui::Checkbox("Wireframe", &wireframe)) {
             renderer->set_wireframe_enabled(wireframe);

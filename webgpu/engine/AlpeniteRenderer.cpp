@@ -129,7 +129,7 @@ struct Cam {
     cam_cm    : vec4<i32>,
     cam_frac  : vec4<f32>,
     globe_eye : vec4<f32>,
-    misc      : vec4<f32>,   // x: wireframe on/off
+    misc      : vec4<f32>,   // x: wireframe on/off, z: colour mode
 }
 @group(0) @binding(0) var<uniform> u : Cam;
 
@@ -150,7 +150,11 @@ fn to_clip(rel : vec3<f32>) -> vec4<f32> {
 
 // cluster id to color
 fn cluster_color(i : u32) -> vec3<f32> {
-    let h = fract(f32(i) * 0.6180339887);
+    // integer hash, f32(i) loses the fraction for ids in the millions (triangles)
+    var x = i * 747796405u + 2891336453u;
+    x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
+    x = (x >> 22u) ^ x;
+    let h = f32(x >> 8u) / 16777216.0;
     let r = abs(h * 6.0 - 3.0) - 1.0;
     let g = 2.0 - abs(h * 6.0 - 2.0);
     let b = 2.0 - abs(h * 6.0 - 4.0);
@@ -158,11 +162,20 @@ fn cluster_color(i : u32) -> vec3<f32> {
     return mix(vec3<f32>(1.0), rgb, 0.8);
 }
 
+// colour modes: 0 cluster, 1 triangle
+fn debug_color(cid : u32, tri : u32) -> vec3<f32> {
+    switch u32(u.misc.z) {
+        case 1u: { return cluster_color(tri); }
+        default: { return cluster_color(cid); }
+    }
+}
+
 struct FillOut {
     @builtin(position) clip : vec4<f32>,
     @location(0) rel  : vec3<f32>,
     @location(1) @interpolate(flat) cid : u32,
     @location(2) bary : vec3<f32>,
+    @location(3) @interpolate(flat) tri : u32,
 }
 
 @vertex
@@ -175,6 +188,7 @@ fn vs_fill(@builtin(vertex_index) vi : u32) -> FillOut {
     out.cid  = cluster_ids[vi / 3u];
     let k = vi % 3u;
     out.bary = vec3<f32>(f32(k == 0u), f32(k == 1u), f32(k == 2u));
+    out.tri  = vi / 3u;
     return out;
 }
 
@@ -184,7 +198,7 @@ fn fs_fill(in : FillOut) -> @location(0) vec4<f32> {
     let n = normalize(cross(dpdx(in.rel), dpdy(in.rel)));
     let sun = normalize(vec3<f32>(0.4, 0.3, 0.85));
     let l = 0.45 + 0.55 * abs(dot(n, sun));
-    var col = cluster_color(in.cid) * l;
+    var col = debug_color(in.cid, in.tri) * l;
 
     // barycentric wireframe
     if (u.misc.x > 0.5) {
@@ -596,7 +610,7 @@ void AlpeniteRenderer::paint(webgpu::rg::RenderGraph* rg, webgpu::rg::TextureHan
     glm::dvec3 eye_unit = eye / glm::dvec3(WGS84_A, WGS84_A, WGS84_B);
     uniform.globe_eye = glm::vec4(glm::vec3(eye_unit), float(glm::dot(eye_unit, eye_unit) - 1.0));
 
-    uniform.misc = glm::vec4(m_wireframe_enabled ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
+    uniform.misc = glm::vec4(m_wireframe_enabled ? 1.0f : 0.0f, 0.0f, float(m_color_mode), 0.0f);
 
     m_camera_config_ubo->update_gpu_data(m_context->webgpu_ctx().queue());
 
