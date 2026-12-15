@@ -65,12 +65,13 @@ struct AlpeniteUniform
     glm::vec4  right;
     glm::vec4  up;
     glm::vec4  fwd;
-    glm::vec4  proj;     // f / aspect, f, near
+    glm::vec4  proj;     // f / aspect, f, near, f * height / 2 (error / distance to px)
     glm::ivec4 cam_cm;   // camera pos in cm
     glm::vec4  cam_frac; // fraction in meters from `cam_frac`
 
     glm::vec4  globe_eye; // ray traced globe
-    glm::vec4  misc; // x: wireframe on/off, z: colour mode
+    glm::vec4  misc; // x: wireframe on/off, y: heatmap scale, z: colour mode, w: pixel error
+    glm::vec4  debug; // x: error tile size (px), y: error tile value (0 projected px, 1 absolute m)
 };
 
 
@@ -95,7 +96,20 @@ public:
     bool wireframe_enabled() const { return m_wireframe_enabled; }
     void set_wireframe_enabled(bool on) { m_wireframe_enabled = on; }
     int color_mode() const { return m_color_mode; }
-    void set_color_mode(int mode) { m_color_mode = mode; } // 0 cluster, 1 triangle
+    void set_color_mode(int mode) { m_color_mode = mode; } // 0 cluster, 1 lod level, 2 group, 3 error, 4 batch, 5 triangle
+    bool bvh_boxes_enabled() const { return m_bvh_boxes_enabled; }
+    void set_bvh_boxes_enabled(bool on) { m_bvh_boxes_enabled = on; }
+    size_t bvh_box_count() const { return m_bvh_boxes.size(); }
+    bool bvh_heat_enabled() const { return m_bvh_heat_enabled; }
+    void set_bvh_heat_enabled(bool on) { m_bvh_heat_enabled = on; }
+    float bvh_heat_scale() const { return m_bvh_heat_scale; }
+    void set_bvh_heat_scale(float percent) { m_bvh_heat_scale = percent; }
+    bool error_tiles_enabled() const { return m_error_tiles_enabled; }
+    void set_error_tiles_enabled(bool on) { m_error_tiles_enabled = on; }
+    int error_tile_size() const { return m_error_tile_size; }
+    void set_error_tile_size(int px) { m_error_tile_size = px; }
+    bool error_tile_absolute() const { return m_error_tile_absolute; }
+    void set_error_tile_absolute(bool on) { m_error_tile_absolute = on; }
     uint64_t cluster_triangle_count() const
     {
         uint64_t n = 0;
@@ -135,22 +149,46 @@ public:
     std::unique_ptr<webgpu::raii::RawBuffer<int32_t>> m_mesh_positions;
     std::unique_ptr<webgpu::raii::RawBuffer<uint32_t>> m_mesh_indices;
     std::unique_ptr<webgpu::raii::RawBuffer<uint32_t>> m_mesh_cluster_ids;
+    std::unique_ptr<webgpu::raii::RawBuffer<glm::uvec4>> m_mesh_cluster_info;
     std::unique_ptr<webgpu::raii::BindGroupLayout> m_mesh_vertex_bind_group_layout;
     std::unique_ptr<webgpu::raii::BindGroup> m_mesh_vertex_bind_group;
 
+    // debug: bvh nodes the cut walk visited, drawn as line boxes
+    std::unique_ptr<webgpu::raii::RenderPipeline> m_box_pipeline;
+    std::unique_ptr<webgpu::raii::RawBuffer<glm::vec4>> m_box_buffer;
+    std::unique_ptr<webgpu::raii::BindGroupLayout> m_box_bind_group_layout;
+    std::unique_ptr<webgpu::raii::BindGroup> m_box_bind_group;
+    std::vector<alp_load::DebugBox> m_bvh_boxes;
+    bool m_bvh_boxes_enabled = false;
+    std::unique_ptr<webgpu::raii::RenderPipeline> m_heat_count_pipeline;
+    std::unique_ptr<webgpu::raii::RenderPipeline> m_heat_resolve_pipeline;
+    std::unique_ptr<webgpu::raii::BindGroupLayout> m_heat_bind_group_layout;
+    bool m_bvh_heat_enabled = false;
+    float m_bvh_heat_scale = 15.0f;
+
+    // debug: max projected error per screen tile
+    bool m_error_tiles_enabled = false;
+    int m_error_tile_size = 32;
+    bool m_error_tile_absolute = false;
+    std::unique_ptr<webgpu::raii::RenderPipeline> m_error_pixel_pipeline;
+    std::unique_ptr<webgpu::raii::ComputePipeline> m_error_tile_pipeline;
+    std::unique_ptr<webgpu::raii::BindGroupLayout> m_error_tile_bind_group_layout;
+    std::unique_ptr<webgpu::raii::RenderPipeline> m_overlay_pipeline;
+
     std::shared_ptr<const alp_load::Dataset> m_dataset;
-    std::vector<alp_load::DrawRange> m_draws; // only here because of the debug UI panel...
+    std::vector<alp_load::DrawRange> m_draws; // only here because of the debug UI panel, and to freez the cut
 
     std::filesystem::path m_dag_dir;
     bool m_wireframe_enabled = false;
     int m_color_mode = 0;
     bool m_reload_pending = false;
     bool m_cut_frozen = false;
-    float m_pixel_error = 2.0f;
+    float m_pixel_error = 1.0f;
 
     void reload();
 
     static constexpr WGPUTextureFormat m_depth_format = WGPUTextureFormat_Depth32Float;
+    static constexpr WGPUTextureFormat m_heat_format = WGPUTextureFormat_R16Float;
 };
 
 } // namespace webgpu_engine

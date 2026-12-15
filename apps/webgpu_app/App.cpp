@@ -352,6 +352,12 @@ void App::start()
         m_alpenite_renderer = std::make_unique<webgpu_engine::AlpeniteRenderer>();
         m_alpenite_renderer->set_context(m_context->engine_context());
         m_alpenite_renderer->initialise_gpu();
+#ifndef __EMSCRIPTEN__
+        // --dataset <folder with dag and bvh> loads it at startup, skips the folder picker
+        const QStringList args = QCoreApplication::arguments();
+        if (const qsizetype i = args.indexOf(QStringLiteral("--dataset")); i >= 0 && i + 1 < args.size())
+            m_alpenite_renderer->set_dag_dir(std::filesystem::path(args[i + 1].toStdWString()) / "dag");
+#endif
 
         // Aplenite uses its own ECEF camera system
         connect(m_input_mapper.get(), &InputMapper::mouse_moved, m_alpenite_renderer.get(), &webgpu_engine::AlpeniteRenderer::mouse_move);

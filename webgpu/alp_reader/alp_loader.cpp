@@ -1,6 +1,7 @@
 #include "alp_loader.h"
 
 #include <algorithm>
+#include <bit>
 #include <map>
 
 #include "alp/bvh.h"
@@ -13,6 +14,11 @@ namespace {
 double nearest_distance(const alp::Aabb3d& box, const glm::dvec3& p)
 {
     return glm::distance(p, glm::clamp(p, box.min, box.max));
+}
+
+double farthest_distance(const alp::Aabb3d& box, const glm::dvec3& p)
+{
+    return glm::length(glm::max(glm::abs(p - box.min), glm::abs(p - box.max)));
 }
 
 bool is_inside(const Frustum& f, const alp::Aabb3d& box)
@@ -46,7 +52,7 @@ std::shared_ptr<const Dataset> load(const std::filesystem::path& dag_dir, Alpeni
     const alp::dag::Dataset dag(dag_dir);
     for (const alp::dag::BatchId& id : dag.list_batches()) {
         alp::dag::ClusterBatch b = dag.read(id);
-        m->batches[id] = { std::move(b.metadata), uint32_t(m->first_triangle.size()) };
+        const uint32_t first_cluster = uint32_t(m->first_triangle.size());
 
         // positions are shared within a batch
         const uint32_t base = uint32_t(mesh.positions_cm.size() / 3);
@@ -55,8 +61,11 @@ std::shared_ptr<const Dataset> load(const std::filesystem::path& dag_dir, Alpeni
             mesh.positions_cm.insert(mesh.positions_cm.end(), { cm.x, cm.y, cm.z });
         }
 
-        for (const alp::dag::Cluster& c : b.clustering.clusters) {
+        for (uint32_t i = 0; i < b.clustering.clusters.size(); ++i) {
+            const alp::dag::Cluster& c = b.clustering.clusters[i];
             const uint32_t cluster = uint32_t(m->first_triangle.size());
+            const float error = float(alp::dag::get_lod_metrics_for_cluster(b.metadata, i).error);
+            mesh.cluster_info.emplace_back(id.level, ~0u, std::bit_cast<uint32_t>(error), uint32_t(m->batches.size()));
             m->first_triangle.push_back(uint32_t(mesh.cluster_ids.size()));
             for (const glm::uvec3& t : c.local_triangles) {
                 for (uint32_t k = 0; k < 3; ++k) {
@@ -65,8 +74,20 @@ std::shared_ptr<const Dataset> load(const std::filesystem::path& dag_dir, Alpeni
                 mesh.cluster_ids.push_back(cluster);
             }
         }
+        m->batches[id] = { std::move(b.metadata), first_cluster };
     }
     m->first_triangle.push_back(uint32_t(mesh.cluster_ids.size()));
+
+    // count up groups for debug draw
+    uint32_t group_id = 0;
+    for (const auto& [id, batch] : m->batches) {
+        for (const alp::dag::GroupMetadata& g : batch.metadata.groups) {
+            for (const alp::dag::ClusterId& child : g.children) {
+                mesh.cluster_info[m->batches.at(child.batch).first_cluster + child.cluster_index].y = group_id;
+            }
+            ++group_id;
+        }
+    }
 
     const alp::bvh::Storage storage(dag_dir.parent_path() / "bvh");
     for (uint32_t i = 0; i < storage.batch_count(); ++i) {
@@ -80,7 +101,7 @@ std::shared_ptr<const Dataset> load(const std::filesystem::path& dag_dir, Alpeni
     return m;
 }
 
-std::vector<DrawRange> select_cut(const Dataset& dataset, const Frustum& frustum, double projection_scale, double max_pixel_error)
+std::vector<DrawRange> select_cut(const Dataset& dataset, const Frustum& frustum, double projection_scale, double max_pixel_error, std::vector<DebugBox>* visited)
 {
     // Note(MatthiasH): recreating a dynamic vector each frame is just stupid but simple enough for now. This will be moved to the
     //                  GPU anyhow later on
@@ -108,26 +129,31 @@ std::vector<DrawRange> select_cut(const Dataset& dataset, const Frustum& frustum
     };
 
     // BVH walk
-    std::vector<alp::bvh::Reference> stack = { dataset.root };
+    std::vector<std::pair<alp::bvh::Reference, uint32_t>> stack = { { dataset.root, 0 } };
     while (!stack.empty()) {
-        const alp::bvh::Reference ref = stack.back();
+        const auto [ref, depth] = stack.back();
         stack.pop_back();
         const alp::bvh::Batch& b = dataset.bvh.at(ref.batch);
         const alp::bvh::Node& node = b.nodes.at(ref.node);
 
-        // skip subtrees iff the parent node is already good enough
         const alp::bvh::NodeHeader& h = node.header;
-        if (projected_error(h.max_parent_error, h.lod_bounds) <= max_pixel_error ||!is_inside(frustum, h.tight_bounds)) {
+        const bool too_fine = projected_error(h.max_parent_error, h.lod_bounds) <= max_pixel_error;
+        const bool too_coarse = h.min_child_error / farthest_distance(h.lod_bounds, frustum.eye) * projection_scale > max_pixel_error;
+        if (too_fine || too_coarse || !is_inside(frustum, h.tight_bounds)) {
             continue;
+        }
+        if (visited) {
+            visited->push_back({ h.tight_bounds.min, h.tight_bounds.max, depth });
         }
 
         if (!node.is_leaf()) {
             for (const alp::bvh::Reference& child : b.children_of(node)) {
-                stack.push_back(child);
+                stack.push_back({ child, depth + 1 });
             }
             continue;
         }
 
+        // TODO: the get_if is stupid; look into to what asm it compiles and get rid of it if possible
         const alp::bvh::SourceId& source = b.source_of(node);
         if (const auto* id = std::get_if<alp::dag::GroupId>(&source)) { // <- group
             const alp::dag::GroupMetadata& group = dataset.batches.at(id->batch).metadata.groups.at(id->group_index);

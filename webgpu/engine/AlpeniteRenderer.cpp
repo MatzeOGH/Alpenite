@@ -119,6 +119,31 @@ fn fs_main(in : VsOut) -> FsOut {
 }
 )";
 
+    constexpr const char* kPlasma = R"(
+fn plasma(t : f32) -> vec3<f32> {
+    let c0 = vec3<f32>(0.05873234392399702, 0.02333670892565664, 0.5433401826748754);
+    let c1 = vec3<f32>(2.176514634195958, 0.2383834171260182, 0.7539604599784036);
+    let c2 = vec3<f32>(-2.689460476458034, -7.455851135738909, 3.110799939717086);
+    let c3 = vec3<f32>(6.130348345893603, 42.3461881477227, -28.51885465332158);
+    let c4 = vec3<f32>(-11.10743619062271, -82.66631109428045, 60.13984767418263);
+    let c5 = vec3<f32>(10.02306557647065, 71.41361770095349, -54.07218655560067);
+    let c6 = vec3<f32>(-3.658713842777788, -22.93153465461149, 18.19190778539828);
+    return clamp(c0 + t * (c1 + t * (c2 + t * (c3 + t * (c4 + t * (c5 + t * c6))))), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn inferno(t : f32) -> vec3<f32> {
+    let c0 = vec3<f32>(0.0002189403691192265, 0.001651004631001012, -0.01948089843709184);
+    let c1 = vec3<f32>(0.1065134194856116, 0.5639564367884091, 3.932712388889277);
+    let c2 = vec3<f32>(11.60249308247187, -3.972853965665698, -15.9423941062914);
+    let c3 = vec3<f32>(-41.70399613139459, 17.43639888205313, 44.35414519872813);
+    let c4 = vec3<f32>(77.162935699427, -33.40235894210092, -81.80730925738993);
+    let c5 = vec3<f32>(-71.31942824499214, 32.62606426397723, 73.20951985803202);
+    let c6 = vec3<f32>(25.13112622477341, -12.24266895238567, -23.07032500287172);
+    let x = clamp(t, 0.0, 1.0);
+    return clamp(c0 + x * (c1 + x * (c2 + x * (c3 + x * (c4 + x * (c5 + x * c6))))), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+)";
+
     constexpr const char* kClusterShader = R"(
 struct Cam {
     eye       : vec4<f32>,
@@ -129,13 +154,41 @@ struct Cam {
     cam_cm    : vec4<i32>,
     cam_frac  : vec4<f32>,
     globe_eye : vec4<f32>,
-    misc      : vec4<f32>,   // x: wireframe on/off, z: colour mode
+    misc      : vec4<f32>,   // x: wireframe on/off, y: heatmap scale, z: colour mode, w: pixel error
+    debug     : vec4<f32>,   // x: error tile size (px), y: error tile value (0 projected px, 1 absolute m)
 }
 @group(0) @binding(0) var<uniform> u : Cam;
 
-@group(1) @binding(0) var<storage, read> positions_cm : array<i32>; // flat xyz
-@group(1) @binding(1) var<storage, read> indices      : array<u32>; // 3 per triangle
-@group(1) @binding(2) var<storage, read> cluster_ids  : array<u32>; // 1 per triangle
+@group(1) @binding(0) var<storage, read> positions_cm : array<i32>;
+@group(1) @binding(1) var<storage, read> indices      : array<u32>;
+@group(1) @binding(2) var<storage, read> cluster_ids  : array<u32>;
+@group(1) @binding(3) var<storage, read> cluster_info : array<vec4<u32>>;
+
+// colour modes: 0 cluster, 1 lod level, 2 group, 3 error, 4 batch, 5 triangle
+fn debug_color(cid : u32, tri : u32) -> vec3<f32> {
+    let info = cluster_info[cid];
+    switch u32(u.misc.z) {
+        case 1u: {
+            return plasma(f32(info.x) / 14.0);
+        }
+        case 2u: {
+            return select(cluster_color(info.y), vec3<f32>(1.0), info.y == 0xffffffffu);
+        }
+        case 3u: {
+            let e = bitcast<f32>(info.z);
+            return select(plasma(clamp((log2(e) + 10.0) / 17.0, 0.0, 1.0)), vec3<f32>(0.2), e <= 0.0);
+        }
+        case 4u: {
+            return cluster_color(info.w);
+        }
+        case 5u: {
+            return cluster_color(tri);
+        }
+        default: {
+            return cluster_color(cid);
+        }
+    }
+}
 
 fn to_rel(pos_cm : vec3<i32>) -> vec3<f32> {
     return vec3<f32>(pos_cm - u.cam_cm.xyz) * 0.01 - u.cam_frac.xyz;
@@ -150,7 +203,6 @@ fn to_clip(rel : vec3<f32>) -> vec4<f32> {
 
 // cluster id to color
 fn cluster_color(i : u32) -> vec3<f32> {
-    // integer hash, f32(i) loses the fraction for ids in the millions (triangles)
     var x = i * 747796405u + 2891336453u;
     x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
     x = (x >> 22u) ^ x;
@@ -162,16 +214,8 @@ fn cluster_color(i : u32) -> vec3<f32> {
     return mix(vec3<f32>(1.0), rgb, 0.8);
 }
 
-// colour modes: 0 cluster, 1 triangle
-fn debug_color(cid : u32, tri : u32) -> vec3<f32> {
-    switch u32(u.misc.z) {
-        case 1u: { return cluster_color(tri); }
-        default: { return cluster_color(cid); }
-    }
-}
-
 struct FillOut {
-    @builtin(position) clip : vec4<f32>,
+    @builtin(position) @invariant clip : vec4<f32>, // the error pass redraws with depth equal
     @location(0) rel  : vec3<f32>,
     @location(1) @interpolate(flat) cid : u32,
     @location(2) bary : vec3<f32>,
@@ -207,6 +251,214 @@ fn fs_fill(in : FillOut) -> @location(0) vec4<f32> {
         col = mix(vec3<f32>(0.0), col, min(a.x, min(a.y, a.z)) * 0.7 + 0.3);
     }
     return vec4<f32>(col, 1.0);
+}
+
+@fragment
+fn fs_error(in : FillOut) -> @location(0) vec4<f32> {
+    let e = bitcast<f32>(cluster_info[in.cid].z);
+    return vec4<f32>(select(e / length(in.rel) * u.proj.w, e, u.debug.y > 0.5), 0.0, 0.0, 0.0);
+}
+)";
+
+    constexpr const char* kErrorTileShader = R"(
+struct Cam {
+    eye       : vec4<f32>,
+    right     : vec4<f32>,
+    up        : vec4<f32>,
+    fwd       : vec4<f32>,
+    proj      : vec4<f32>,
+    cam_cm    : vec4<i32>,
+    cam_frac  : vec4<f32>,
+    globe_eye : vec4<f32>,
+    misc      : vec4<f32>,
+    debug     : vec4<f32>,   // x: error tile size (px), y: error tile value (0 projected px, 1 absolute m)
+}
+@group(0) @binding(0) var<uniform> u : Cam;
+
+@group(1) @binding(0) var error_px : texture_2d<f32>;
+@group(1) @binding(1) var overlay : texture_storage_2d<rgba8unorm, write>;
+
+// 3 x 5 glyphs
+const FONT = array<u32, 11>(0x7B6Fu, 0x2C97u, 0x73E7u, 0x73CFu, 0x5BC9u, 0x79CFu, 0x79EFu, 0x7249u, 0x7BEFu, 0x7BCFu, 0x0002u);
+
+var<workgroup> tile_max : atomic<u32>;
+var<workgroup> tile_hit : atomic<u32>;
+
+fn glyphs(e : f32) -> array<u32, 4> {
+    if (e < 0.9995) {
+        let v = u32(round(e * 1000.0));
+        return array<u32, 4>(10u, v / 100u % 10u, v / 10u % 10u, v % 10u);
+    }
+    if (e < 9.995) {
+        let v = u32(round(e * 100.0));
+        return array<u32, 4>(v / 100u % 10u, 10u, v / 10u % 10u, v % 10u);
+    }
+    if (e < 99.95) {
+        let v = u32(round(e * 10.0));
+        return array<u32, 4>(v / 100u % 10u, v / 10u % 10u, 10u, v % 10u);
+    }
+    let v = min(u32(round(e)), 9999u);
+    return array<u32, 4>(v / 1000u % 10u, v / 100u % 10u, v / 10u % 10u, v % 10u);
+}
+
+@compute @workgroup_size(8, 8)
+fn cs_error_tiles(@builtin(workgroup_id) wg : vec3<u32>, @builtin(local_invocation_id) lid : vec3<u32>, @builtin(local_invocation_index) li : u32) {
+    if (li == 0u) {
+        atomicStore(&tile_max, 0u);
+        atomicStore(&tile_hit, 0u);
+    }
+    workgroupBarrier();
+
+    // find max error and hit count per tile
+    let tile = u32(u.debug.x);
+    let per_thread = (tile + 7u) / 8u;
+    let size = textureDimensions(error_px);
+    let first = wg.xy * tile + lid.xy * per_thread;
+    for (var y = 0u; y < per_thread; y++) {
+        for (var x = 0u; x < per_thread; x++) {
+            let p = first + vec2<u32>(x, y);
+            if (any(p >= size) || any(p - wg.xy * tile >= vec2<u32>(tile))) { continue; }
+            let e = textureLoad(error_px, p, 0).r;
+            if (e >= 0.0) {
+                atomicMax(&tile_max, bitcast<u32>(e));
+                atomicStore(&tile_hit, 1u);
+            }
+        }
+    }
+    workgroupBarrier();
+
+    let hit = atomicLoad(&tile_hit) != 0u;
+    let e = bitcast<f32>(atomicLoad(&tile_max));
+    let g = glyphs(e);
+
+    // text color
+    var text = select(vec3<f32>(1.0, 0.55, 0.2), vec3<f32>(0.4, 1.0, 0.4), e > u.misc.w * 0.5);
+
+    if (u.debug.y > 0.5) {
+        text = vec3<f32>(1.0);
+    }
+
+    for (var y = 0u; y < per_thread; y++) {
+        for (var x = 0u; x < per_thread; x++) {
+            let p = first + vec2<u32>(x, y);
+            let t = p - wg.xy * tile; // within the tile
+            if (any(p >= size) || any(t >= vec2<u32>(tile))) { continue; }
+            var c = vec4<f32>(0.0);
+            if (t.x == 0u || t.y == 0u) { c = vec4<f32>(1.0, 1.0, 1.0, 0.15); } // tile grid
+            if (hit && t.x >= 1u && t.x < 36u && t.y >= 1u && t.y < 15u) {
+                c = vec4<f32>(0.0, 0.0, 0.0, 0.6);
+                // glyphs at 2x: 6 x 10 px, 8 px apart, from (3, 3)
+                if (t.x >= 3u && t.y >= 3u && t.y < 13u) {
+                    let k = (t.x - 3u) / 8u;
+                    let gx = (t.x - 3u) % 8u / 2u;
+                    let gy = (t.y - 3u) / 2u;
+                    if (k < 4u && gx < 3u && ((FONT[g[k]] >> (14u - gy * 3u - gx)) & 1u) != 0u) {
+                        c = vec4<f32>(text, 1.0);
+                    }
+                }
+            }
+            textureStore(overlay, p, c);
+        }
+    }
+}
+)";
+
+    constexpr const char* kBoxShader = R"(
+struct Cam {
+    eye       : vec4<f32>,
+    right     : vec4<f32>,
+    up        : vec4<f32>,
+    fwd       : vec4<f32>,
+    proj      : vec4<f32>,
+    cam_cm    : vec4<i32>,
+    cam_frac  : vec4<f32>,
+    globe_eye : vec4<f32>,
+    misc      : vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> u : Cam;
+
+@group(1) @binding(0) var<storage, read> boxes : array<vec4<f32>>;
+
+// 12 edges as corner pairs
+const EDGES = array<u32, 24>(0u,1u, 2u,3u, 4u,5u, 6u,7u, 0u,2u, 1u,3u, 4u,6u, 5u,7u, 0u,4u, 1u,5u, 2u,6u, 3u,7u);
+
+struct BoxOut {
+    @builtin(position) clip : vec4<f32>,
+    @location(0) @interpolate(flat) depth : u32,
+}
+
+@vertex
+fn vs_box(@builtin(vertex_index) vi : u32) -> BoxOut {
+    let lo = boxes[(vi / 24u) * 2u];
+    let hi = boxes[(vi / 24u) * 2u + 1u];
+    let c = EDGES[vi % 24u];
+    let rel = select(lo.xyz, hi.xyz, vec3<bool>((c & 1u) != 0u, (c & 2u) != 0u, (c & 4u) != 0u));
+    var out : BoxOut;
+    out.clip = vec4<f32>(dot(rel, u.right.xyz) * u.proj.x, dot(rel, u.up.xyz) * u.proj.y, u.proj.z, dot(rel, u.fwd.xyz));
+    out.depth = u32(lo.w);
+    return out;
+}
+
+@fragment
+fn fs_box(in : BoxOut) -> @location(0) vec4<f32> {
+    let h = fract(f32(in.depth) * 0.6180339887);
+    let rgb = clamp(vec3<f32>(abs(h * 6.0 - 3.0) - 1.0, 2.0 - abs(h * 6.0 - 2.0), 2.0 - abs(h * 6.0 - 4.0)), vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(rgb, 1.0);
+}
+
+struct FaceOut {
+    @builtin(position) clip : vec4<f32>,
+    @location(0) rel : vec3<f32>,
+    @location(1) @interpolate(flat) outward : vec3<f32>,
+}
+
+@vertex
+fn vs_face(@builtin(vertex_index) vi : u32) -> FaceOut {
+    let lo = boxes[(vi / 36u) * 2u].xyz;
+    let hi = boxes[(vi / 36u) * 2u + 1u].xyz;
+    let f = (vi % 36u) / 6u;
+    let axis = f / 2u;
+    let quad = array<vec2<u32>, 6>(vec2(0u, 0u), vec2(1u, 0u), vec2(1u, 1u), vec2(0u, 0u), vec2(1u, 1u), vec2(0u, 1u))[vi % 6u];
+    var bits = vec3<u32>(0u);
+    bits[axis] = f % 2u;
+    bits[(axis + 1u) % 3u] = quad.x;
+    bits[(axis + 2u) % 3u] = quad.y;
+    let rel = select(lo, hi, bits == vec3<u32>(1u));
+    var n = vec3<f32>(0.0);
+    n[axis] = select(-1.0, 1.0, f % 2u == 1u);
+    var out : FaceOut;
+    out.clip = vec4<f32>(dot(rel, u.right.xyz) * u.proj.x, dot(rel, u.up.xyz) * u.proj.y, u.proj.z, dot(rel, u.fwd.xyz));
+    out.rel = rel;
+    out.outward = n;
+    return out;
+}
+
+@fragment
+fn fs_heat_count(in : FaceOut) -> @location(0) vec4<f32> {
+    if (dot(in.outward, in.rel) <= 0.0) {
+        discard;
+    }
+    return vec4<f32>(1.0, 0.0, 0.0, 0.0);
+}
+
+@group(1) @binding(1) var heat : texture_2d<f32>;
+
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vi : u32) -> @builtin(position) vec4<f32> {
+    let p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    return vec4<f32>(p[vi], 0.0, 1.0);
+}
+
+@fragment
+fn fs_heat_resolve(@builtin(position) pos : vec4<f32>) -> @location(0) vec4<f32> {
+    let n = textureLoad(heat, vec2<i32>(pos.xy), 0).r;
+    let t = 1.0 - exp2(-n * u.misc.y);
+    return vec4<f32>(inferno(t), 1.0);
+}
+
+@fragment
+fn fs_overlay(@builtin(position) pos : vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(heat, vec2<i32>(pos.xy), 0);
 }
 )";
 
@@ -414,7 +666,7 @@ void AlpeniteRenderer::initialise_gpu()
 
     WGPUBindGroupLayoutEntry camera_entry {
         .binding = 0,
-        .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
+        .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment | WGPUShaderStage_Compute,
         .buffer = {
             .type = WGPUBufferBindingType_Uniform,
             .minBindingSize = sizeof(AlpeniteUniform),
@@ -431,87 +683,247 @@ void AlpeniteRenderer::initialise_gpu()
     m_pipeline_layout = std::make_unique<webgpu::raii::PipelineLayout>(
         device, std::vector<WGPUBindGroupLayout> { m_camera_bind_group_layout->handle() }, "alpenite pipeline layout");
 
-    WGPUColorTargetState color_target {};
-    color_target.format = m_context->webgpu_ctx().surface_texture_format();
-    color_target.writeMask = WGPUColorWriteMask_All;
+    const WGPUTextureFormat surface_format = m_context->webgpu_ctx().surface_texture_format();
+    const WGPUMultisampleState no_msaa { .count = 1, .mask = 0xFFFFFFFFu };
 
-    WGPUFragmentState fragment {};
-    fragment.module = m_shader_module->handle();
-    fragment.entryPoint = str("fs_main");
-    fragment.targetCount = 1;
-    fragment.targets = &color_target;
+    WGPUColorTargetState color_target {
+        .format = surface_format,
+        .writeMask = WGPUColorWriteMask_All,
+    };
 
-    WGPUStencilFaceState stencil_face {};
-    stencil_face.compare = WGPUCompareFunction_Always;
-    stencil_face.failOp = WGPUStencilOperation_Keep;
-    stencil_face.depthFailOp = WGPUStencilOperation_Keep;
-    stencil_face.passOp = WGPUStencilOperation_Keep;
+    WGPUFragmentState fragment {
+        .module = m_shader_module->handle(),
+        .entryPoint = str("fs_main"),
+        .targetCount = 1,
+        .targets = &color_target,
+    };
 
-    WGPUDepthStencilState depth_stencil {};
-    depth_stencil.format = m_depth_format;
-    depth_stencil.depthWriteEnabled = WGPUOptionalBool_True;
-    depth_stencil.depthCompare = WGPUCompareFunction_GreaterEqual;
-    depth_stencil.stencilReadMask = 0;
-    depth_stencil.stencilWriteMask = 0;
-    depth_stencil.stencilFront = stencil_face;
-    depth_stencil.stencilBack = stencil_face;
+    const WGPUStencilFaceState stencil_face {
+        .compare = WGPUCompareFunction_Always,
+        .failOp = WGPUStencilOperation_Keep,
+        .depthFailOp = WGPUStencilOperation_Keep,
+        .passOp = WGPUStencilOperation_Keep,
+    };
 
-    WGPURenderPipelineDescriptor desc {};
-    desc.label = str("AlpeniteRenderer::grid");
-    desc.layout = m_pipeline_layout->handle();
-    desc.vertex.module = m_shader_module->handle();
-    desc.vertex.entryPoint = str("vs_main");
-    desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-    desc.primitive.frontFace = WGPUFrontFace_CCW;
-    desc.primitive.cullMode = WGPUCullMode_None;
-    desc.depthStencil = &depth_stencil;
-    desc.multisample.count = 1;
-    desc.multisample.mask = 0xFFFFFFFFu;
-    desc.fragment = &fragment;
+    WGPUDepthStencilState depth_stencil {
+        .format = m_depth_format,
+        .depthWriteEnabled = WGPUOptionalBool_True,
+        .depthCompare = WGPUCompareFunction_GreaterEqual,
+        .stencilFront = stencil_face,
+        .stencilBack = stencil_face,
+        .stencilReadMask = 0,
+        .stencilWriteMask = 0,
+    };
+
+    WGPURenderPipelineDescriptor desc {
+        .label = str("AlpeniteRenderer::grid"),
+        .layout = m_pipeline_layout->handle(),
+        .vertex = { .module = m_shader_module->handle(), .entryPoint = str("vs_main") },
+        .primitive = { .topology = WGPUPrimitiveTopology_TriangleList, .frontFace = WGPUFrontFace_CCW, .cullMode = WGPUCullMode_None },
+        .depthStencil = &depth_stencil,
+        .multisample = no_msaa,
+        .fragment = &fragment,
+    };
 
     m_pipeline = std::make_unique<webgpu::raii::RenderPipeline>(device, desc);
 
-    m_mesh_shader_module = m_context->webgpu_ctx().resource_registry().compile_shader_from_code(device, kClusterShader, "AlpeniteRenderer::cluster");
+    m_mesh_shader_module = m_context->webgpu_ctx().resource_registry().compile_shader_from_code(device, std::string(kPlasma) + kClusterShader, "AlpeniteRenderer::cluster");
 
-    // positions, indices, cluster ids
-    std::vector<WGPUBindGroupLayoutEntry> vertex_storage_entries(3);
-    for (uint32_t i = 0; i < 3; ++i) {
-        vertex_storage_entries[i].binding = i;
-        vertex_storage_entries[i].visibility = WGPUShaderStage_Vertex;
-        vertex_storage_entries[i].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
-    }
-    m_mesh_vertex_bind_group_layout = std::make_unique<webgpu::raii::BindGroupLayout>(
-        device, vertex_storage_entries, "alpenite mesh vertex storage layout");
+    // positions, indices, cluster ids, cluster info (fragment reads it for the colour modes)
+    const auto storage_entry = [](uint32_t binding, WGPUShaderStage visibility) {
+        return WGPUBindGroupLayoutEntry { .binding = binding, .visibility = visibility, .buffer = { .type = WGPUBufferBindingType_ReadOnlyStorage } };
+    };
+    m_mesh_vertex_bind_group_layout = std::make_unique<webgpu::raii::BindGroupLayout>(device,
+        std::vector<WGPUBindGroupLayoutEntry> {
+            storage_entry(0, WGPUShaderStage_Vertex),
+            storage_entry(1, WGPUShaderStage_Vertex),
+            storage_entry(2, WGPUShaderStage_Vertex),
+            storage_entry(3, WGPUShaderStage_Fragment),
+        },
+        "alpenite mesh vertex storage layout");
 
     m_mesh_pipeline_layout = std::make_unique<webgpu::raii::PipelineLayout>(
         device, std::vector<WGPUBindGroupLayout> { m_camera_bind_group_layout->handle(), m_mesh_vertex_bind_group_layout->handle() },
         "alpenite mesh pipeline layout");
 
-    WGPUColorTargetState mesh_color {};
-    mesh_color.format = m_context->webgpu_ctx().surface_texture_format();
-    mesh_color.writeMask = WGPUColorWriteMask_All;
+    WGPUColorTargetState mesh_color {
+        .format = surface_format,
+        .writeMask = WGPUColorWriteMask_All,
+    };
 
-    WGPUFragmentState mesh_fragment {};
-    mesh_fragment.module = m_mesh_shader_module->handle();
-    mesh_fragment.entryPoint = str("fs_fill");
-    mesh_fragment.targetCount = 1;
-    mesh_fragment.targets = &mesh_color;
+    WGPUFragmentState mesh_fragment {
+        .module = m_mesh_shader_module->handle(),
+        .entryPoint = str("fs_fill"),
+        .targetCount = 1,
+        .targets = &mesh_color,
+    };
 
-    WGPURenderPipelineDescriptor mesh_desc {};
-    mesh_desc.label = str("AlpeniteRenderer::cluster_fill");
-    mesh_desc.layout = m_mesh_pipeline_layout->handle();
-    mesh_desc.vertex.module = m_mesh_shader_module->handle();
-    mesh_desc.vertex.entryPoint = str("vs_fill");
-    mesh_desc.vertex.bufferCount = 0;
-    mesh_desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-    mesh_desc.primitive.frontFace = WGPUFrontFace_CCW;
-    mesh_desc.primitive.cullMode = WGPUCullMode_None;
-    mesh_desc.depthStencil = &depth_stencil;
-    mesh_desc.multisample.count = 1;
-    mesh_desc.multisample.mask = 0xFFFFFFFFu;
-    mesh_desc.fragment = &mesh_fragment;
+    WGPURenderPipelineDescriptor mesh_desc {
+        .label = str("AlpeniteRenderer::cluster_fill"),
+        .layout = m_mesh_pipeline_layout->handle(),
+        .vertex = { .module = m_mesh_shader_module->handle(), .entryPoint = str("vs_fill") },
+        .primitive = { .topology = WGPUPrimitiveTopology_TriangleList, .frontFace = WGPUFrontFace_CCW, .cullMode = WGPUCullMode_None },
+        .depthStencil = &depth_stencil,
+        .multisample = no_msaa,
+        .fragment = &mesh_fragment,
+    };
 
     m_mesh_pipeline = std::make_unique<webgpu::raii::RenderPipeline>(device, mesh_desc);
+
+    // bvh debug boxes, depth tested against the mesh but not written
+    auto box_module = m_context->webgpu_ctx().resource_registry().compile_shader_from_code(device, std::string(kPlasma) + kBoxShader, "AlpeniteRenderer::bvh_boxes");
+    m_box_bind_group_layout = std::make_unique<webgpu::raii::BindGroupLayout>(
+        device, std::vector<WGPUBindGroupLayoutEntry> { storage_entry(0, WGPUShaderStage_Vertex) }, "alpenite bvh box layout");
+    webgpu::raii::PipelineLayout box_layout(
+        device, std::vector<WGPUBindGroupLayout> { m_camera_bind_group_layout->handle(), m_box_bind_group_layout->handle() }, "alpenite bvh box pipeline layout");
+
+    WGPUDepthStencilState box_depth = depth_stencil;
+    box_depth.depthWriteEnabled = WGPUOptionalBool_False;
+
+    WGPUFragmentState box_fragment {
+        .module = box_module->handle(),
+        .entryPoint = str("fs_box"),
+        .targetCount = 1,
+        .targets = &mesh_color,
+    };
+
+    WGPURenderPipelineDescriptor box_desc {
+        .label = str("AlpeniteRenderer::bvh_boxes"),
+        .layout = box_layout.handle(),
+        .vertex = { .module = box_module->handle(), .entryPoint = str("vs_box") },
+        .primitive = { .topology = WGPUPrimitiveTopology_LineList, .frontFace = WGPUFrontFace_CCW, .cullMode = WGPUCullMode_None },
+        .depthStencil = &box_depth,
+        .multisample = no_msaa,
+        .fragment = &box_fragment,
+    };
+    m_box_pipeline = std::make_unique<webgpu::raii::RenderPipeline>(device, box_desc);
+
+    // heatmap count
+    const WGPUBlendComponent add { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_One, .dstFactor = WGPUBlendFactor_One };
+    WGPUBlendState add_blend { .color = add, .alpha = add };
+    WGPUColorTargetState count_target {
+        .format = m_heat_format,
+        .blend = &add_blend,
+        .writeMask = WGPUColorWriteMask_Red,
+    };
+    WGPUFragmentState count_fragment {
+        .module = box_module->handle(),
+        .entryPoint = str("fs_heat_count"),
+        .targetCount = 1,
+        .targets = &count_target,
+    };
+    WGPURenderPipelineDescriptor count_desc {
+        .label = str("AlpeniteRenderer::bvh_heat_count"),
+        .layout = box_layout.handle(),
+        .vertex = { .module = box_module->handle(), .entryPoint = str("vs_face") },
+        .primitive = { .topology = WGPUPrimitiveTopology_TriangleList, .frontFace = WGPUFrontFace_CCW, .cullMode = WGPUCullMode_None },
+        .depthStencil = nullptr,
+        .multisample = no_msaa,
+        .fragment = &count_fragment,
+    };
+    m_heat_count_pipeline = std::make_unique<webgpu::raii::RenderPipeline>(device, count_desc);
+
+    // heatmap resolve
+    const WGPUBindGroupLayoutEntry heat_entry {
+        .binding = 1,
+        .visibility = WGPUShaderStage_Fragment,
+        .texture = { .sampleType = WGPUTextureSampleType_UnfilterableFloat, .viewDimension = WGPUTextureViewDimension_2D },
+    };
+    m_heat_bind_group_layout = std::make_unique<webgpu::raii::BindGroupLayout>(
+        device, std::vector<WGPUBindGroupLayoutEntry> { heat_entry }, "alpenite bvh heat layout");
+    webgpu::raii::PipelineLayout resolve_layout(
+        device, std::vector<WGPUBindGroupLayout> { m_camera_bind_group_layout->handle(), m_heat_bind_group_layout->handle() }, "alpenite bvh heat resolve layout");
+    WGPUBlendState over_blend {
+        .color = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_SrcAlpha, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
+        .alpha = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_One },
+    };
+    WGPUColorTargetState resolve_target {
+        .format = surface_format,
+        .blend = &over_blend,
+        .writeMask = WGPUColorWriteMask_All,
+    };
+    WGPUFragmentState resolve_fragment {
+        .module = box_module->handle(),
+        .entryPoint = str("fs_heat_resolve"),
+        .targetCount = 1,
+        .targets = &resolve_target,
+    };
+    WGPURenderPipelineDescriptor resolve_desc {
+        .label = str("AlpeniteRenderer::bvh_heat_resolve"),
+        .layout = resolve_layout.handle(),
+        .vertex = { .module = box_module->handle(), .entryPoint = str("vs_fullscreen") },
+        .primitive = { .topology = WGPUPrimitiveTopology_TriangleList, .frontFace = WGPUFrontFace_CCW, .cullMode = WGPUCullMode_None },
+        .depthStencil = nullptr,
+        .multisample = no_msaa,
+        .fragment = &resolve_fragment,
+    };
+    m_heat_resolve_pipeline = std::make_unique<webgpu::raii::RenderPipeline>(device, resolve_desc);
+
+    // error tiles: error per visible pixel (redraw, depth equal), max per tile and its text in compute, blended over the frame
+    WGPUDepthStencilState equal_depth = depth_stencil;
+    equal_depth.depthWriteEnabled = WGPUOptionalBool_False;
+    equal_depth.depthCompare = WGPUCompareFunction_Equal;
+    WGPUColorTargetState error_target {
+        .format = WGPUTextureFormat_R32Float,
+        .writeMask = WGPUColorWriteMask_Red,
+    };
+    WGPUFragmentState error_fragment {
+        .module = m_mesh_shader_module->handle(),
+        .entryPoint = str("fs_error"),
+        .targetCount = 1,
+        .targets = &error_target,
+    };
+    WGPURenderPipelineDescriptor error_desc {
+        .label = str("AlpeniteRenderer::error_pixels"),
+        .layout = m_mesh_pipeline_layout->handle(),
+        .vertex = { .module = m_mesh_shader_module->handle(), .entryPoint = str("vs_fill") },
+        .primitive = { .topology = WGPUPrimitiveTopology_TriangleList, .frontFace = WGPUFrontFace_CCW, .cullMode = WGPUCullMode_None },
+        .depthStencil = &equal_depth,
+        .multisample = no_msaa,
+        .fragment = &error_fragment,
+    };
+    m_error_pixel_pipeline = std::make_unique<webgpu::raii::RenderPipeline>(device, error_desc);
+
+    auto tile_module = m_context->webgpu_ctx().resource_registry().compile_shader_from_code(device, kErrorTileShader, "AlpeniteRenderer::error_tiles");
+    m_error_tile_bind_group_layout = std::make_unique<webgpu::raii::BindGroupLayout>(device,
+        std::vector<WGPUBindGroupLayoutEntry> {
+            {
+                .binding = 0,
+                .visibility = WGPUShaderStage_Compute,
+                .texture = { .sampleType = WGPUTextureSampleType_UnfilterableFloat, .viewDimension = WGPUTextureViewDimension_2D },
+            },
+            {
+                .binding = 1,
+                .visibility = WGPUShaderStage_Compute,
+                .storageTexture = { .access = WGPUStorageTextureAccess_WriteOnly, .format = WGPUTextureFormat_RGBA8Unorm, .viewDimension = WGPUTextureViewDimension_2D },
+            },
+        },
+        "alpenite error tile layout");
+    webgpu::raii::PipelineLayout tile_layout(
+        device, std::vector<WGPUBindGroupLayout> { m_camera_bind_group_layout->handle(), m_error_tile_bind_group_layout->handle() }, "alpenite error tile pipeline layout");
+    const WGPUComputePipelineDescriptor tile_desc {
+        .label = str("AlpeniteRenderer::error_tiles"),
+        .layout = tile_layout.handle(),
+        .compute = { .module = tile_module->handle(), .entryPoint = str("cs_error_tiles") },
+    };
+    m_error_tile_pipeline = std::make_unique<webgpu::raii::ComputePipeline>(device, tile_desc);
+
+    WGPUFragmentState overlay_fragment {
+        .module = box_module->handle(),
+        .entryPoint = str("fs_overlay"),
+        .targetCount = 1,
+        .targets = &resolve_target,
+    };
+    WGPURenderPipelineDescriptor overlay_desc {
+        .label = str("AlpeniteRenderer::overlay"),
+        .layout = resolve_layout.handle(),
+        .vertex = { .module = box_module->handle(), .entryPoint = str("vs_fullscreen") },
+        .primitive = { .topology = WGPUPrimitiveTopology_TriangleList, .frontFace = WGPUFrontFace_CCW, .cullMode = WGPUCullMode_None },
+        .depthStencil = nullptr,
+        .multisample = no_msaa,
+        .fragment = &overlay_fragment,
+    };
+    m_overlay_pipeline = std::make_unique<webgpu::raii::RenderPipeline>(device, overlay_desc);
 }
 
 void AlpeniteRenderer::reload()
@@ -520,8 +932,10 @@ void AlpeniteRenderer::reload()
     m_mesh_positions.reset();
     m_mesh_indices.reset();
     m_mesh_cluster_ids.reset();
+    m_mesh_cluster_info.reset();
     m_dataset.reset();
     m_draws.clear();
+    m_bvh_boxes.clear();
     if (!std::filesystem::is_directory(m_dag_dir) || !std::filesystem::exists(m_dag_dir.parent_path() / "bvh" / "index.bin")) {
         qWarning() << "alpenite: need a dag folder with a bvh folder next to it, got" << m_dag_dir.string();
         return;
@@ -543,6 +957,7 @@ void AlpeniteRenderer::reload()
         m_mesh_positions = upload(mesh.positions_cm, "alpenite cluster positions");
         m_mesh_indices = upload(mesh.indices, "alpenite cluster indices");
         m_mesh_cluster_ids = upload(mesh.cluster_ids, "alpenite cluster ids");
+        m_mesh_cluster_info = upload(mesh.cluster_info, "alpenite cluster info");
     }
 
     m_mesh_vertex_bind_group = std::make_unique<webgpu::raii::BindGroup>(device, *m_mesh_vertex_bind_group_layout,
@@ -550,6 +965,7 @@ void AlpeniteRenderer::reload()
             m_mesh_positions->create_bind_group_entry(0),
             m_mesh_indices->create_bind_group_entry(1),
             m_mesh_cluster_ids->create_bind_group_entry(2),
+            m_mesh_cluster_info->create_bind_group_entry(3),
         },
         "alpenite mesh vertex bind group");
 }
@@ -590,7 +1006,8 @@ void AlpeniteRenderer::paint(webgpu::rg::RenderGraph* rg, webgpu::rg::TextureHan
             }
         };
 
-        m_draws = alp_load::select_cut(*m_dataset, frustum, field_of_view * double(size.y) / 2.0, m_pixel_error);
+        m_bvh_boxes.clear();
+        m_draws = alp_load::select_cut(*m_dataset, frustum, field_of_view * double(size.y) / 2.0, m_pixel_error, m_bvh_boxes_enabled || m_bvh_heat_enabled ? &m_bvh_boxes : nullptr);
     }
 
     for ( int i = 0; i < 3; ++i)
@@ -605,14 +1022,34 @@ void AlpeniteRenderer::paint(webgpu::rg::RenderGraph* rg, webgpu::rg::TextureHan
     uniform.right = glm::vec4(glm::vec3(right), 1.0);
     uniform.up = glm::vec4(glm::vec3(up), 1.0);
     uniform.fwd = glm::vec4(glm::vec3(fwd), 1.0);
-    uniform.proj = glm::vec4(float ( field_of_view * size.y / size.x), float(field_of_view), float(near), 0.0f);
+    uniform.proj = glm::vec4(float ( field_of_view * size.y / size.x), float(field_of_view), float(near), float(field_of_view * size.y / 2.0));
 
     glm::dvec3 eye_unit = eye / glm::dvec3(WGS84_A, WGS84_A, WGS84_B);
     uniform.globe_eye = glm::vec4(glm::vec3(eye_unit), float(glm::dot(eye_unit, eye_unit) - 1.0));
 
-    uniform.misc = glm::vec4(m_wireframe_enabled ? 1.0f : 0.0f, 0.0f, float(m_color_mode), 0.0f);
+    uniform.misc = glm::vec4(m_wireframe_enabled ? 1.0f : 0.0f, m_bvh_heat_scale / 100.0f, float(m_color_mode), m_pixel_error);
+    uniform.debug = glm::vec4(float(m_error_tile_size), m_error_tile_absolute ? 1.0f : 0.0f, 0.0f, 0.0f);
 
     m_camera_config_ubo->update_gpu_data(m_context->webgpu_ctx().queue());
+
+    uint32_t box_count = 0;
+    if ((m_bvh_boxes_enabled || m_bvh_heat_enabled) && !m_bvh_boxes.empty()) {
+        std::vector<glm::vec4> rel;
+        rel.reserve(m_bvh_boxes.size() * 2);
+        for (const alp_load::DebugBox& b : m_bvh_boxes) {
+            rel.emplace_back(glm::vec3(b.min - eye), float(b.depth));
+            rel.emplace_back(glm::vec3(b.max - eye), 0.0f);
+        }
+        WGPUDevice device = m_context->webgpu_ctx().device();
+        if (!m_box_buffer || m_box_buffer->size() < rel.size()) {
+            m_box_buffer = std::make_unique<webgpu::raii::RawBuffer<glm::vec4>>(
+                device, WGPUBufferUsage(WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst), rel.size() * 2, "alpenite bvh boxes");
+            m_box_bind_group = std::make_unique<webgpu::raii::BindGroup>(device, *m_box_bind_group_layout,
+                std::initializer_list<WGPUBindGroupEntry> { m_box_buffer->create_bind_group_entry(0) }, "alpenite bvh box bind group");
+        }
+        m_box_buffer->write(m_context->webgpu_ctx().queue(), rel.data(), rel.size());
+        box_count = uint32_t(m_bvh_boxes.size());
+    }
 
     // DRAWING
 
@@ -623,7 +1060,7 @@ void AlpeniteRenderer::paint(webgpu::rg::RenderGraph* rg, webgpu::rg::TextureHan
             b.color(target, 0, { .clear = { 0.02, 0.02, 0.05, 1.0 } });
             b.depth_stencil(depth, { .clearDepth = 0.0f }); // reverse-Z
         },
-        [this](webgpu::rg::PassContext& c) {
+        [this, line_count = m_bvh_boxes_enabled ? box_count : 0u](webgpu::rg::PassContext& c) {
             wgpuRenderPassEncoderSetPipeline(c.render_pass, m_pipeline->handle());
             wgpuRenderPassEncoderSetBindGroup(c.render_pass, 0, m_camera_bind_group->handle(), 0, nullptr);
             wgpuRenderPassEncoderDraw(c.render_pass, 3, 1, 0, 0);
@@ -636,7 +1073,84 @@ void AlpeniteRenderer::paint(webgpu::rg::RenderGraph* rg, webgpu::rg::TextureHan
                     wgpuRenderPassEncoderDraw(c.render_pass, r.triangle_count * 3, 1, r.first_triangle * 3, 0);
                 }
             }
+
+            if (line_count > 0) {
+                wgpuRenderPassEncoderSetPipeline(c.render_pass, m_box_pipeline->handle());
+                wgpuRenderPassEncoderSetBindGroup(c.render_pass, 0, m_camera_bind_group->handle(), 0, nullptr);
+                wgpuRenderPassEncoderSetBindGroup(c.render_pass, 1, m_box_bind_group->handle(), 0, nullptr);
+                wgpuRenderPassEncoderDraw(c.render_pass, line_count * 24, 1, 0, 0);
+            }
         });
+
+    if (m_bvh_heat_enabled && box_count > 0) {
+        auto heat = rg->create_transient_texture("alpenite.bvh_heat", webgpu::rg::texture_relative(m_heat_format, target, 1.0f));
+        rg->add_pass("Alpenite.BvhHeatCount", webgpu::rg::PassKind::Graphics,
+            [heat](webgpu::rg::PassBuilder& b) { b.color(heat, 0, { .clear = { 0, 0, 0, 0 } }); },
+            [this, box_count](webgpu::rg::PassContext& c) {
+                wgpuRenderPassEncoderSetPipeline(c.render_pass, m_heat_count_pipeline->handle());
+                wgpuRenderPassEncoderSetBindGroup(c.render_pass, 0, m_camera_bind_group->handle(), 0, nullptr);
+                wgpuRenderPassEncoderSetBindGroup(c.render_pass, 1, m_box_bind_group->handle(), 0, nullptr);
+                wgpuRenderPassEncoderDraw(c.render_pass, box_count * 36, 1, 0, 0);
+            });
+        rg->add_pass("Alpenite.BvhHeatResolve", webgpu::rg::PassKind::Graphics,
+            [target, heat](webgpu::rg::PassBuilder& b) {
+                b.color(target, 0, { .load = WGPULoadOp_Load });
+                b.sampled(heat);
+            },
+            [this, heat](webgpu::rg::PassContext& c) {
+                webgpu::raii::BindGroup bind_group(c.device, *m_heat_bind_group_layout, { c.bind(1, heat) }, "alpenite bvh heat bind group");
+                wgpuRenderPassEncoderSetPipeline(c.render_pass, m_heat_resolve_pipeline->handle());
+                wgpuRenderPassEncoderSetBindGroup(c.render_pass, 0, m_camera_bind_group->handle(), 0, nullptr);
+                wgpuRenderPassEncoderSetBindGroup(c.render_pass, 1, bind_group.handle(), 0, nullptr);
+                wgpuRenderPassEncoderDraw(c.render_pass, 3, 1, 0, 0);
+            });
+    }
+
+    if (m_error_tiles_enabled && m_mesh_vertex_bind_group && !m_draws.empty()) {
+
+        auto error = rg->create_transient_texture("alpenite.error_px", webgpu::rg::texture_relative(WGPUTextureFormat_R32Float, target, 1.0f));
+        auto overlay = rg->create_transient_texture("alpenite.error_tiles", webgpu::rg::texture_relative(WGPUTextureFormat_RGBA8Unorm, target, 1.0f));
+
+        rg->add_pass("Alpenite.ErrorPixels", webgpu::rg::PassKind::Graphics,
+            [error, depth](webgpu::rg::PassBuilder& b) {
+                b.color(error, 0, { .clear = { -1.0, 0, 0, 0 } });
+                b.depth_stencil_read_only(depth);
+            },
+            [this](webgpu::rg::PassContext& c) {
+                wgpuRenderPassEncoderSetPipeline(c.render_pass, m_error_pixel_pipeline->handle());
+                wgpuRenderPassEncoderSetBindGroup(c.render_pass, 0, m_camera_bind_group->handle(), 0, nullptr);
+                wgpuRenderPassEncoderSetBindGroup(c.render_pass, 1, m_mesh_vertex_bind_group->handle(), 0, nullptr);
+                for (const alp_load::DrawRange& r : m_draws) {
+                    wgpuRenderPassEncoderDraw(c.render_pass, r.triangle_count * 3, 1, r.first_triangle * 3, 0);
+                }
+            });
+
+        rg->add_pass("Alpenite.ErrorTiles", webgpu::rg::PassKind::Compute,
+            [error, overlay](webgpu::rg::PassBuilder& b) {
+                b.sampled(error);
+                b.storage_write(overlay);
+            },
+            [this, error, overlay, size, tile = uint32_t(m_error_tile_size)](webgpu::rg::PassContext& c) {
+                webgpu::raii::BindGroup bind_group(c.device, *m_error_tile_bind_group_layout, { c.bind(0, error), c.bind(1, overlay) }, "alpenite error tile bind group");
+                wgpuComputePassEncoderSetPipeline(c.compute_pass, m_error_tile_pipeline->handle());
+                wgpuComputePassEncoderSetBindGroup(c.compute_pass, 0, m_camera_bind_group->handle(), 0, nullptr);
+                wgpuComputePassEncoderSetBindGroup(c.compute_pass, 1, bind_group.handle(), 0, nullptr);
+                wgpuComputePassEncoderDispatchWorkgroups(c.compute_pass, (size.x + tile - 1) / tile, (size.y + tile - 1) / tile, 1);
+            });
+
+        rg->add_pass("Alpenite.ErrorOverlay", webgpu::rg::PassKind::Graphics,
+            [target, overlay](webgpu::rg::PassBuilder& b) {
+                b.color(target, 0, { .load = WGPULoadOp_Load });
+                b.sampled(overlay);
+            },
+            [this, overlay](webgpu::rg::PassContext& c) {
+                webgpu::raii::BindGroup bind_group(c.device, *m_heat_bind_group_layout, { c.bind(1, overlay) }, "alpenite error overlay bind group");
+                wgpuRenderPassEncoderSetPipeline(c.render_pass, m_overlay_pipeline->handle());
+                wgpuRenderPassEncoderSetBindGroup(c.render_pass, 0, m_camera_bind_group->handle(), 0, nullptr);
+                wgpuRenderPassEncoderSetBindGroup(c.render_pass, 1, bind_group.handle(), 0, nullptr);
+                wgpuRenderPassEncoderDraw(c.render_pass, 3, 1, 0, 0);
+            });
+    }
 }
 
 void AlpeniteRenderer::advance(double dt)
